@@ -22,10 +22,13 @@ def test_paper_parallel_own_book_at_cap_still_blocks(monkeypatch):
 
 def test_without_paper_parallel_counts_all_books(monkeypatch):
     _paper_parallel(monkeypatch, on=False)
+    monkeypatch.setattr(TradingLoopService, "_is_live_binance", staticmethod(lambda: False))
+    monkeypatch.setattr("backend.services.trading_loop.is_split_book", lambda: False)
     assert TradingLoopService._execution_total_open(9, 1) == 9
 
 
-def test_live_binance_counts_all_books(monkeypatch):
-    monkeypatch.setenv("BINANCE_PAPER_PARALLEL", "true")
+def test_live_binance_uses_own_book(monkeypatch):
+    monkeypatch.setenv("BINANCE_PAPER_PARALLEL", "false")
     monkeypatch.setattr(TradingLoopService, "_is_live_binance", staticmethod(lambda: True))
-    assert TradingLoopService._execution_total_open(9, 1) == 9
+    # 8 cTrader FX symbols + 1 live Binance crypto symbol: only the 1 counts for Binance.
+    assert TradingLoopService._execution_total_open(9, 1) == 1

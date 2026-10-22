@@ -74,4 +74,13 @@ def test_loop_book_is_paper_fills_in_paper_parallel(monkeypatch):
 
 def test_loop_book_unchanged_without_paper_parallel(monkeypatch):
     monkeypatch.setenv("BINANCE_PAPER_PARALLEL", "false")
+    monkeypatch.setattr(TradingLoopService, "_is_live_binance", staticmethod(lambda: False))
+    monkeypatch.setattr("backend.services.trading_loop.is_split_book", lambda: False)
     assert TradingLoopService._risk_position_book(FX) is None
+
+
+def test_loop_book_is_crypto_fills_in_live_binance(monkeypatch):
+    monkeypatch.setenv("BINANCE_PAPER_PARALLEL", "false")
+    monkeypatch.setattr(TradingLoopService, "_is_live_binance", staticmethod(lambda: True))
+    book = TradingLoopService._risk_position_book(FX + [_paper("BTCUSDC")])
+    assert [t.symbol for t in book] == ["BTCUSDC"]
