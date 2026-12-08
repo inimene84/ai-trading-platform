@@ -45,7 +45,7 @@ from backend.services.funding_filter import (
 )
 from backend.services.portfolio_risk_manager import evaluate_entry, positions_from_objects
 
-from backend.services.entry_blocklists import entry_block_reason
+from backend.services.entry_blocklists import ctrader_metals_enabled, entry_block_reason
 logger = logging.getLogger(__name__)
 
 # Broker rejects that will fail identically on every retry of the same order.
@@ -113,7 +113,7 @@ class SignalCandidateEngine:
             "post_reaction_window_min": 10,   # Window duration for post-reaction entries
             "max_spread_pips": 2.0,           # Max allowable spread in pips for FX
             "max_slippage_pips": 1.5,         # Max slippage tolerance
-            "default_risk_pct": 0.5,          # Default risk % per trade
+            "default_risk_pct": float(os.getenv("DEFAULT_RISK_PCT", "0.5")),  # Risk % per trade
             # Logged fallback only — live sizing uses broker equity via _resolve_equity().
             "account_equity_override": EQUITY_FALLBACK_USD,
             "strategies_enabled": {
@@ -134,7 +134,7 @@ class SignalCandidateEngine:
             "max_ctrader_lots": float(os.getenv("CTRADER_MAX_LOTS", "0.10")),
             "max_metal_lots": float(os.getenv("CTRADER_MAX_METAL_LOTS", "0.01")),
             "one_position_per_symbol": os.getenv("CTRADER_ONE_POSITION_PER_SYMBOL", "true").lower() == "true",
-            "include_metals": os.getenv("CTRADER_INCLUDE_METALS", "true").lower() == "true",
+            "include_metals": ctrader_metals_enabled(),
             "max_same_base": int(os.getenv("CTRADER_MAX_SAME_BASE", "2")),
             "max_currency_exposure": int(os.getenv("CTRADER_MAX_CURRENCY_EXPOSURE", "2")),
             "max_candidates": int(os.getenv("CTRADER_MAX_CANDIDATES", "200")),
@@ -336,13 +336,12 @@ class SignalCandidateEngine:
     # ── cTrader FX side invert ──────────────────────────────────────────────
     # IC demo book (Sep 11–24, n=55 closed): ~18% win rate / −$121 vs ~73% /
     # +$121 if every side were flipped. MOMENTUM_TREND_PULSE dominated.
-    # BUY=1 / SELL=2 on Spotware is conventional — this is strategy polarity
-    # vs subsequent FX moves (trend pulse in a mean-reverting tape), not a
-    # protocol mapping bug. Default ON for cTrader FX only; Binance untouched.
-    # Disable with CTRADER_INVERT_SIDE=false after the edge is re-measured.
+    # BUY=1 / SELL=2 on Spotware is conventional — any flip is strategy
+    # polarity, not a protocol mapping bug. Keep it opt-in until the edge is
+    # re-measured on a fresh closed book. Binance is never affected.
     @staticmethod
     def _ctrader_invert_side_enabled() -> bool:
-        return os.getenv("CTRADER_INVERT_SIDE", "true").strip().lower() in ("1", "true", "yes", "on")
+        return os.getenv("CTRADER_INVERT_SIDE", "false").strip().lower() in ("1", "true", "yes", "on")
 
     @staticmethod
     def invert_trade_side(direction: Optional[str]) -> str:

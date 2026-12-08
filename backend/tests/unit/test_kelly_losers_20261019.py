@@ -262,7 +262,7 @@ def test_binance_paper_candidates_size_from_paper_book(monkeypatch):
 
 @pytest.fixture
 def default_blocklists(monkeypatch):
-    for k in ("CTRADER_DISABLED_STRATEGIES", "CTRADER_SYMBOL_BLOCKLIST", "BINANCE_BASE_BLOCKLIST", "BINANCE_ORPHAN_ADOPTION"):
+    for k in ("CTRADER_DISABLED_STRATEGIES", "CTRADER_SYMBOL_BLOCKLIST", "CTRADER_INCLUDE_METALS", "BINANCE_BASE_BLOCKLIST", "BINANCE_ORPHAN_ADOPTION"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -288,9 +288,18 @@ def test_binance_small_caps_blocked(default_blocklists):
         assert not is_binance_blocked_symbol(sym), sym
 
 
+def test_ctrader_metals_require_explicit_opt_in(monkeypatch):
+    monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")
+    monkeypatch.setenv("CTRADER_INCLUDE_METALS", "false")
+    assert entry_block_reason("ctrader", "XAUUSD", "VIBE_MA20_60")
+    monkeypatch.setenv("CTRADER_INCLUDE_METALS", "true")
+    assert entry_block_reason("ctrader", "XAUUSD", "VIBE_MA20_60") is None
+
+
 def test_blocklists_env_override(monkeypatch):
     monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")
     monkeypatch.setenv("CTRADER_DISABLED_STRATEGIES", "none")
+    monkeypatch.setenv("CTRADER_INCLUDE_METALS", "true")
     assert entry_block_reason("ctrader", "XAUUSD", "MOMENTUM_TREND_PULSE") is None
 
 
@@ -426,10 +435,18 @@ def test_kelly_scales_existing_risk_per_trade_formula(monkeypatch):
         assert risk_usd == pytest.approx(10_000.0 * pct * 0.5, rel=1e-6)
 
 
-def test_signal_engine_default_risk_pct_unchanged():
+def test_signal_engine_default_risk_pct_unchanged(monkeypatch):
     from backend.services.signal_candidate_engine import SignalCandidateEngine
 
+    monkeypatch.delenv("DEFAULT_RISK_PCT", raising=False)
     assert SignalCandidateEngine().timing_config["default_risk_pct"] == 0.5
+
+
+def test_signal_engine_risk_pct_uses_explicit_environment_value(monkeypatch):
+    from backend.services.signal_candidate_engine import SignalCandidateEngine
+
+    monkeypatch.setenv("DEFAULT_RISK_PCT", "1.2")
+    assert SignalCandidateEngine().timing_config["default_risk_pct"] == 1.2
 
 
 @pytest.mark.asyncio

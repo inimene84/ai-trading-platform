@@ -326,7 +326,7 @@ async def test_execute_candidate_accepts_ctrader_sent_status():
     assert signal_candidate_engine.candidates[sig_id]["status"] == CandidateStatus.EXECUTED
     mock_persist.assert_called_once()
     assert mock_persist.call_args.kwargs["symbol"] == "EURUSD"
-    # Default CTRADER_INVERT_SIDE=true: BUY setup is sent as SELL with mirrored SL/TP.
+    # This test explicitly enables inversion and checks mirrored protection.
     assert mock_persist.call_args.kwargs["direction"] == "SELL"
     assert mock_place.call_args.kwargs["direction"] == "SELL"
     assert mock_place.call_args.kwargs["stop_loss"] == pytest.approx(1.0880)
@@ -374,7 +374,9 @@ async def test_execute_candidate_rejects_simulated_when_credentials_exist():
 
 
 @pytest.mark.asyncio
-async def test_execute_candidate_skips_market_closed_without_blocking_queue():
+async def test_execute_candidate_skips_market_closed_without_blocking_queue(monkeypatch):
+    monkeypatch.setenv("CTRADER_INCLUDE_METALS", "true")
+    monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")
     now_ts = int(time.time())
     sig_id = "test-exec-closed-01"
     signal_candidate_engine.candidates[sig_id] = {
@@ -794,6 +796,7 @@ def test_calculate_size_scales_with_live_equity():
 
 def test_calculate_size_crypto_uses_candidate_stop_not_hardcoded_pct():
     engine = SignalCandidateEngine()
+    engine.timing_config["default_risk_pct"] = 0.5
     with patch(
         "backend.services.signal_candidate_engine.binance_futures_broker.get_balance",
         return_value={"equity": 10000.0},

@@ -76,8 +76,9 @@ async def test_scan_markets_skips_symbols_without_enough_bars():
 # ── Inverted stop geometry on short macro trades ─────────────────────────────
 
 @pytest.mark.asyncio
-async def test_macro_sell_candidate_has_stop_above_entry():
+async def test_macro_sell_candidate_has_stop_above_entry(monkeypatch):
     """A short with its stop below entry never caps the loss."""
+    monkeypatch.setenv("CTRADER_INVERT_SIDE", "false")
     # Volatility must clear the broker minimum stop (10 pips) after the
     # 1.2x ATR multiplier, else the geometry veto correctly rejects the trade.
     bearish = [
@@ -111,16 +112,9 @@ async def test_macro_sell_candidate_has_stop_above_entry():
 
     assert created, "a falling market should produce a macro candidate"
     for c in created:
-        # CTRADER_INVERT_SIDE default ON: strategy SELL is stored as BUY.
-        # Geometry must still match the *stored* side.
-        if c["direction"] == "SELL":
-            assert c["stop_loss"] > c["entry_price"], "SELL stop must sit above entry"
-            assert c["take_profit"] < c["entry_price"], "SELL target must sit below entry"
-        else:
-            assert c["direction"] == "BUY"
-            assert c.get("original_direction") == "SELL"
-            assert c["stop_loss"] < c["entry_price"], "BUY stop must sit below entry"
-            assert c["take_profit"] > c["entry_price"], "BUY target must sit above entry"
+        assert c["direction"] == "SELL", "with inversion disabled, bearish tape stays SELL"
+        assert c["stop_loss"] > c["entry_price"], "SELL stop must sit above entry"
+        assert c["take_profit"] < c["entry_price"], "SELL target must sit below entry"
 
 
 # ── Binance / cTrader timeframe mapping ──────────────────────────────────────

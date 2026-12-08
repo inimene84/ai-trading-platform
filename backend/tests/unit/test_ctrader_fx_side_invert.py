@@ -21,10 +21,16 @@ from backend.services.ctrader_service import CTraderService
 
 @pytest.fixture(autouse=True)
 def _no_loser_blocklists(monkeypatch):
-    """Side-invert fixtures use MOMENTUM_TREND_PULSE / XAUUSD; the Oct 19
-    blocklists are covered in test_kelly_losers_20261019.py."""
+    """Side-invert fixtures opt in; blocklists are tested elsewhere."""
     monkeypatch.setenv("CTRADER_DISABLED_STRATEGIES", "none")
     monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")
+    monkeypatch.setenv("CTRADER_INCLUDE_METALS", "true")
+    monkeypatch.setenv("CTRADER_INVERT_SIDE", "true")
+
+
+def test_invert_side_defaults_off(monkeypatch):
+    monkeypatch.delenv("CTRADER_INVERT_SIDE", raising=False)
+    assert SignalCandidateEngine._ctrader_invert_side_enabled() is False
 
 
 def test_log_safe_strips_crlf():

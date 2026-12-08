@@ -296,8 +296,8 @@ export const SettingsView = () => {
           error={errors.ADMIN_API_KEY}
           onChange={(v) => updateSetting('ADMIN_API_KEY', v)}
           type="password"
-          placeholder="Required when backend ADMIN_API_KEY is set"
-          description="Sent as X-API-Key for loop start/stop and config updates."
+          placeholder="Match a backend admin token"
+          description="Sent as X-API-Key for private trading data and controls, including positions, status, start/stop, and config."
         />
       </SettingsSection>
 
