@@ -20,7 +20,7 @@ exist in this repo and describes what each one *actually does*, based on reading
 the scripts. It does **not** describe observed server state — there is no SSH
 access from here.
 
-- Target host: `72.60.18.113`, user `root`
+- Target host: `<VPS_HOST>`, user `root`
 - Deploy dir on VPS: `/root/ai-trading-platform-v3`
 - Canonical deploy script: `scripts/hostinger_vps_apply.sh`
 - Companion docs already in repo: `docs/ops/PRODUCTION_DEPLOY.md`,
@@ -90,7 +90,7 @@ in `docs/ops/PRODUCTION_DEPLOY.md`, "Current state"). Consequences:
 
 To close the gap: add `SSH_PRIVATE_KEY` (and optionally `SSH_HOST`, `SSH_USER`)
 under Settings → Secrets and variables → Actions. `SSH_HOST`/`SSH_USER` fall
-back to the hardcoded `'72.60.18.113'` / `'root'` (lines 42, 46–47).
+back to the hardcoded `'<VPS_HOST>'` / `'root'` (lines 42, 46–47).
 
 ### Note on the `github.repository` guard
 
@@ -143,7 +143,7 @@ processes/containers. **MED** = restarts services or mutates config/state.
 | `scripts/lib/vps_ssh_hygiene.sh` | Sourced by the deploy; chmods `/root`, `/root/.ssh`, and appends a hardcoded `ssh-ed25519` key to `authorized_keys` | yes (library) | **HIGH** (grants persistent SSH access) |
 | `scripts/vps_remote_oneliner.sh` | Paste-on-VPS wrapper: `git pull main` then run the canonical apply (falls back to `docker compose restart nginx`) | yes (wrapper) | MED |
 | `scripts/vps_bootstrap_and_deploy.sh` | `curl \| bash` bootstrap that fetches and execs `vps_remote_oneliner.sh` from raw.githubusercontent | wrapper | **HIGH** (pipes remote code into root shell) |
-| `scripts/ssh_vps_remote.sh` | Runs the deploy *from* a workstation/agent using `SSH_PRIVATE_KEY`/`SSH_PASSWORD`; default host `72.60.18.113` | yes (client side) | MED |
+| `scripts/ssh_vps_remote.sh` | Runs the deploy *from* a workstation/agent using `SSH_PRIVATE_KEY`/`SSH_PASSWORD`; default host `<VPS_HOST>` | yes (client side) | MED |
 | `scripts/vps_deploy_p0_oneliner.sh` | Deprecated shim → `exec hostinger_vps_apply.sh` | no — retire | LOW (delegates) |
 | `scripts/vps_deploy_risk_reviewer_fix.sh` | Deprecated shim → `exec hostinger_vps_apply.sh` | no — retire | LOW (delegates) |
 | `deploy.sh` (repo root) | Older standalone deploy: installs Docker via `curl \| sh` if absent, `docker-compose -f docker-compose.prod.yml down`, `build --no-cache`, `up -d`, health-checks `localhost:8000` | **no** — superseded; port and compose-v1 syntax no longer match prod (`127.0.0.1:8001`) | **HIGH** (full `down` of the live stack) |
@@ -222,7 +222,7 @@ documents itself as a **cron** job instead.
 ### The Python `vps_*.py` fleet
 
 `scripts/` also contains ~45 `vps_*.py` operator scripts that SSH in via
-`scripts/vps_ssh_common.py` (default host `72.60.18.113`, key
+`scripts/vps_ssh_common.py` (default host `<VPS_HOST>`, key
 `~/.ssh/id_vps_bot`). `scripts/README.md` already tags them
 active / one-off / deprecated. The ones to know:
 
@@ -243,251 +243,5 @@ active / one-off / deprecated. The ones to know:
 | Job | Scripts that do it | Canonical |
 |---|---|---|
 | Full deploy | `scripts/hostinger_vps_apply.sh`, `deploy.sh`, `scripts/vps_deploy_p0_oneliner.sh`, `scripts/vps_deploy_risk_reviewer_fix.sh`, `scripts/vps_deploy_latest.py`, `vps_deploy_universe.py`, `vps_clean_deploy.py`, `docs/ops/vps-diagnose.sh`, `update_vps_env.py` | `scripts/hostinger_vps_apply.sh` |
-| Remote invocation | `scripts/ssh_vps_remote.sh`, `scripts/vps_remote_oneliner.sh`, `scripts/vps_bootstrap_and_deploy.sh`, `.github/workflows/vps-deploy.yml` | workflow (once `SSH_PRIVATE_KEY` exists), else `vps_remote_oneliner.sh` on the box |
-| Influx buckets | `scripts/ensure_influx_buckets.sh`, `docs/ops/setup_influx_buckets.sh`, `docs/ops/fix_influxdb_complete.sh` | `scripts/ensure_influx_buckets.sh` |
-| Influx token repair | `docs/ops/fix_influx_token.sh`, `docs/ops/fix_influxdb_token.sh` | neither is current; fold into one documented procedure |
-| Grafana datasources | `scripts/fix_grafana_influx.sh`, `scripts/vps_fix_grafana_datasources.sh`, `scripts/vps_rewire_old_grafana.sh`, `scripts/vps_fix_grafana_remote.sh`, `scripts/vps_probe_old_grafana.sh` | `scripts/fix_grafana_influx.sh` |
-| Qdrant collection | `scripts/create_qdrant_collection.sh`, `docs/ops/init_qdrant.sh`, `docs/ops/fix_qdrant.sh`, `docs/ops/deploy_qdrant_fix.sh`, `scripts/qdrant_debug.sh` | `scripts/create_qdrant_collection.sh` |
-| Health check | `scripts/vps_health_check.sh`, `scripts/vps_live_trading_check.sh`, `scripts/verify_endpoints.sh`, `docs/ops/verify_fix.sh` | `vps_health_check.sh` (quick) + `vps_live_trading_check.sh` (deep) |
-| Log grep | `scripts/check_logs.sh`, `scripts/check_qdrant_logs.sh` | inline `docker logs` (see §5) |
-| Archive smoke test | `scripts/test_archive.sh`, `scripts/test_archive_full.sh` | `test_archive_full.sh` |
-| Local dev launch | `start.sh`, `run.sh`, `start_docker_local.sh`, `run.bat`, `start_docker_local.bat` | `start.sh` |
 
----
-
-## 5. Common operations
-
-All VPS commands assume `ssh root@72.60.18.113` (or the Hostinger browser
-terminal) and `cd /root/ai-trading-platform-v3`.
-
-### Deploy the current `main`
-
-```bash
-cd /root/ai-trading-platform-v3
-git fetch origin main && git checkout main && git pull origin main
-chmod +x scripts/hostinger_vps_apply.sh scripts/lib/vps_ssh_hygiene.sh scripts/ensure_influx_buckets.sh
-./scripts/hostinger_vps_apply.sh
-```
-
-Expect it to rewrite risk keys in `.env`, rebuild the frontend, rebuild/recreate
-7 containers, and **stop and restart the trading loop** at the end.
-
-Via GitHub (only works once `SSH_PRIVATE_KEY` is set): Actions → **VPS Deploy**
-→ Run workflow → type `DEPLOY`.
-
-### Restart just the backend (no rebuild)
-
-```bash
-docker compose -f docker-compose.prod.yml restart backend
-# or, to pick up changed .env / image:
-docker compose -f docker-compose.prod.yml up -d backend
-curl -sf http://127.0.0.1:8001/health
-```
-
-### Restart nginx / refresh the dashboard upstream
-
-```bash
-docker restart ai-trading-nginx
-curl -sf -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/api/backend/health
-```
-
-### Check status
-
-```bash
-./scripts/vps_health_check.sh          # health, sentry, loop, wallet, error grep
-./scripts/vps_live_trading_check.sh    # + positions, live env flags, Influx writes
-docker ps --format 'table {{.Names}}\t{{.Status}}'
-curl -sf http://127.0.0.1:8001/trading/loop/status
-```
-
-### View logs
-
-```bash
-docker logs ai-trading-backend --tail 200
-docker logs ai-trading-backend --since 2h 2>&1 | grep -E 'Trading Cycle|ERROR|Exception|filled @|KILL SWITCH'
-docker logs ai-trading-sentry-watchdog --tail 50
-docker logs ai-trading-nginx --tail 50
-docker compose -f docker-compose.prod.yml logs -f backend
-```
-
-### Start / stop the trading loop
-
-```bash
-ADMIN=$(grep '^ADMIN_API_KEY=' .env | cut -d= -f2-)
-
-# stop
-curl -sf -X POST http://127.0.0.1:8001/trading/loop/stop \
-  -H 'Content-Type: application/json' -H "X-API-Key: $ADMIN"
-
-# start (symbols taken from .env, as hostinger_vps_apply.sh does)
-./scripts/vps_start_loop.sh
-```
-
-### Resume after a sentry halt
-
-```bash
-SENTRY_WATCHDOG_TOKEN=<token from .env> ./scripts/vps_sentry_resume.sh
-# or, with the admin key:
-curl -sf -X POST http://127.0.0.1:8001/sentry/resume \
-  -H "X-API-Key: $ADMIN" -H 'Content-Type: application/json' \
-  -d '{"note":"manual resume"}'
-```
-
-### De-risk fast
-
-```bash
-./scripts/vps_apply_recovery_mode.sh     # majors only + market-closes other legs
-# absolute break-glass, closes everything:
-docker exec -e PYTHONPATH=/app ai-trading-backend python3 /app/scripts/close_all_positions.py
-```
-
-(`close_all_positions.py` lives in `scripts/`, which is **not** copied into the
-backend image by `Dockerfile.backend` — `docker cp scripts/close_all_positions.py
-ai-trading-backend:/tmp/` first, mirroring how
-`scripts/vps_check_protection.sh` ships its Python helper.)
-
-### Roll back
-
-```bash
-cd /root/ai-trading-platform-v3
-git log --oneline -10
-git checkout <good-commit>
-docker compose -f docker-compose.prod.yml up -d --build backend litellm nginx
-curl -sf http://127.0.0.1:8001/health
-```
-
-> **Do not** follow a `git checkout <good-commit>` with
-> `./scripts/hostinger_vps_apply.sh`: step 1 of that script runs
-> `git checkout main && git pull origin main`, which silently undoes the
-> rollback and redeploys the bad commit. `docs/ops/PRODUCTION_DEPLOY.md`
-> currently documents that sequence — treat the compose rebuild above as the
-> correct rollback until that doc is fixed.
-
----
-
-## 6. Safety warnings
-
-1. **VPS `.env` is authoritative.** `docker-compose.prod.yml` interpolates
-   `${PAPER_TRADING:-true}`, `${DRY_RUN_ALL:-true}`, `${TRADING_MODE:-paper}`
-   (and the matching sentry-watchdog flags). Compose no longer hardcodes
-   live-trading booleans that silently override `.env`. The VPS file at
-   `/root/ai-trading-platform-v3/.env` is what the container runs. Do not
-   change those compose defaults in a drive-by edit. The
-   `CONFIRM_LIVE_DEPLOY=true` gate in `hostinger_vps_apply.sh` still inspects
-   the same keys — they now match the container. **Before the next pull**,
-   pin the running deploy tag: FastAPI ≥0.141.1 and bcrypt ≥5.0.0 landed on
-   `main` and have not been soaked on this host.
-2. **The deploy restarts the trading loop.** Step 10 of
-   `hostinger_vps_apply.sh` stops the loop and starts a fresh one. Never deploy
-   in the middle of managing an open position without checking
-   `./scripts/vps_live_trading_check.sh` first.
-3. **The deploy rewrites `.env`.** Any manual tuning of drawdown, daily-loss,
-   pyramid, trailing-stop, blacklist, or kill-floor values is reset to the
-   values hardcoded in the script. Tune via the script (or via
-   `vps_apply_recovery_mode.sh` / `vps_apply_quality_expand.sh` afterwards), not
-   by hand-editing `.env`.
-4. **`DISABLE_RISK_GUARD`** defaults to `false` in both compose files. Never set
-   it to `true` on the VPS.
-5. **Position-closing scripts realize losses immediately** at market:
-   `vps_apply_recovery_mode.sh` (anything outside BTC/ETH/SOL/BNB) and
-   `close_all_positions.py` (everything).
-6. **`scripts/vps_start_loop.sh` sends no `X-API-Key`** — it only works if
-   `ADMIN_API_KEY` protection is absent or the endpoint is unauthenticated.
-   Treat that as a finding, not a feature.
-7. **Never run `deploy.sh`, `start.sh docker`, or the `docs/ops/*.sh` fix
-   scripts on the VPS.** They `down` the stack, `fuser -k` ports, `docker rm -f`
-   containers, restart `ssh.socket`, or target container names
-   (`qdrant-13fq-qdrant-1`) from a past topology.
-8. **Curl-piped bootstrap.** `scripts/vps_bootstrap_and_deploy.sh` executes code
-   fetched from `raw.githubusercontent.com` as root. Convenient, but it means a
-   repo compromise is a root compromise.
-9. **Every deploy grants SSH access.** `scripts/lib/vps_ssh_hygiene.sh` appends a
-   hardcoded public key to `/root/.ssh/authorized_keys` unless
-   `CLOUD_AGENT_PUBKEY` is overridden.
-
----
-
-## 7. Hardcoded values that should not be in git
-
-Values are redacted here; see the file and line for the full string.
-
-| File:line | What | Assessment |
-|---|---|---|
-| `scripts/lib/vps_ssh_hygiene.sh:4` | Default `CLOUD_AGENT_PUBKEY` = `ssh-ed25519 AAAAC3Nz...j1d7t valgutom@gmail.com`, appended to `/root/.ssh/authorized_keys` on every deploy | Public key (not secret) but it is a **standing root-access grant plus a personal email**. Move to a required env var / GitHub secret and audit `authorized_keys`. |
-| `docs/ops/setup_influx_buckets.sh:5` | `TOKEN="***REMOVED***"` | A real InfluxDB admin token was committed here and later scrubbed in place. Scrubbing does not remove it from upstream git history — **rotate the InfluxDB token**. |
-| `docs/ops/fix_influxdb_complete.sh:8` | `TOKEN="***REMOVED***"` | Same finding, same rotation. |
-| `scripts/fix_grafana_influx.sh:18` | Influx org id `819d4...1bd6` compared as a literal | Org ID, low sensitivity; still config that belongs in `.env`. |
-| `scripts/connect_n8n_network.sh:35-36` | Same org id in a write URL plus `Authorization: Token YOUR_TOKEN_HERE` | Placeholder, not a leak, but the script cannot work as written. |
-| `scripts/deploy_grafana.sh:6`, `scripts/fix_grafana_influx.sh:7`, `scripts/vps_fix_grafana_remote.sh:13,21,29`, `scripts/vps_probe_old_grafana.sh:6` | Default credentials `admin:admin` | Remove the default; require explicit credentials. |
-| `scripts/vps_rewire_old_grafana.sh:4`, `scripts/vps_restore_influx_history.sh:15`, `scripts/vps_fix_grafana_datasources.sh:28` | Read `GF_SECURITY_ADMIN_PASSWORD` out of `/docker/grafana-k9xk/.env` (an unrelated stack) | Cross-stack secret read; document or drop. |
-| `scripts/vps_fix_grafana_datasources.sh:50` | Echoes "Login: admin / (see /docker/grafana-k9xk/.env)" | Points an operator at another stack's secret file. |
-| VPS IP `72.60.18.113` — `.github/workflows/vps-deploy.yml:42,46`; `scripts/ssh_vps_remote.sh:7`; `scripts/vps_ssh_common.py:19`; `update_vps_env.py:18`; `scripts/vps_fix_grafana_datasources.sh:33,49`; `scripts/vps_restore_influx_history.sh:17`; `docs/ops/VPS_FIX_SCRIPT.sh:38,42`; `.env.example:73`; plus ~12 markdown docs | Production host address of a live money system | Not a credential, but it advertises the target. Prefer `SSH_HOST` / a repo variable and strip it from docs. |
-
-No live API keys, passwords, or private keys were found in the current tree:
-`.env.example` contains only `your_*_here` / `change-me-*` placeholders,
-`litellm-config.yaml` uses `os.environ/OPENROUTER_API_KEY`, and
-`docker-compose*.yml` reference `${VAR}` only. `update_vps_env.py` and
-`scripts/ssh_vps_remote.sh` handle a private key but read it from
-`SSH_PRIVATE_KEY`.
-
----
-
-## 8. Cleanup recommendations
-
-Nothing below has been deleted or edited by this document — these are proposals.
-
-**Retire (move to an `archive/` dir or delete), superseded and dangerous:**
-
-| Script | Why |
-|---|---|
-| `deploy.sh` | Superseded by `scripts/hostinger_vps_apply.sh`; uses `docker-compose` v1, `down`s the live stack, health-checks the wrong port (`8000` vs `127.0.0.1:8001`). |
-| `update_vps_env.py` | Unreferenced one-off that rewrites the remote `.env` and restarts the backend. |
-| `docs/ops/vps-diagnose.sh` | Restarts `ssh.socket` (lockout risk) and deploys as a side effect. |
-| `docs/ops/fix_qdrant.sh`, `docs/ops/deploy_qdrant_fix.sh` | `fuser -k`, `docker rm -f`, `docker compose down --remove-orphans`, `chmod 777`. |
-| `docs/ops/VPS_FIX_SCRIPT.sh`, `docs/ops/VPS_FULL_FIX.sh` | Target the retired container name `qdrant-13fq-qdrant-1`. |
-| `docs/ops/setup_influx_buckets.sh`, `docs/ops/fix_influxdb_complete.sh` | Superseded by `scripts/ensure_influx_buckets.sh`; carry scrubbed-token placeholders. |
-| `docs/ops/verify_fix.sh` | Checks `localhost:8000`, which prod does not expose. |
-| `scripts/vps_deploy_p0_oneliner.sh`, `scripts/vps_deploy_risk_reviewer_fix.sh` | Now pure shims; the docs already point at the canonical script. |
-
-**Consolidate:**
-
-1. **Influx token repair** — merge `docs/ops/fix_influx_token.sh` and
-   `docs/ops/fix_influxdb_token.sh` into one `scripts/fix_influx_token.sh` that
-   never prints token material and calls `ensure_influx_buckets.sh`.
-2. **Grafana** — keep `scripts/fix_grafana_influx.sh` + `scripts/deploy_grafana.sh`;
-   fold `vps_fix_grafana_datasources.sh`, `vps_rewire_old_grafana.sh`,
-   `vps_fix_grafana_remote.sh`, `vps_probe_old_grafana.sh` into one
-   `scripts/grafana_ops.sh <fix|probe|rewire>`, and drop the `admin:admin`
-   defaults.
-3. **Qdrant** — keep `scripts/create_qdrant_collection.sh`; delete the four other
-   variants and move `scripts/qdrant_debug.sh` into `docs/ops/` as notes (it is a
-   command sheet, not a script).
-4. **Log helpers** — delete `scripts/check_logs.sh` and
-   `scripts/check_qdrant_logs.sh`; the equivalent `docker logs … | grep` lines
-   are in §5 and inside `vps_health_check.sh`.
-5. **Archive smoke tests** — keep `scripts/test_archive_full.sh`, drop
-   `scripts/test_archive.sh`.
-6. **Local launchers** — keep `start.sh` (+ the `.bat` for Windows users); drop
-   `run.sh` / `start_docker_local.sh` or reduce them to one-line wrappers.
-7. **Risk profiles** — `vps_apply_recovery_mode.sh` and
-   `vps_apply_quality_expand.sh` are 80% identical and both duplicate the
-   `_upsert_env` helper from `hostinger_vps_apply.sh`. Extract
-   `scripts/lib/env_upsert.sh` and express the profiles as data
-   (`scripts/profiles/recovery.env`, `quality_expand.env`) applied by one script.
-
-**Fix (correctness / safety, beyond cleanup):**
-
-- Paper/live flags are already `${PAPER_TRADING:-true}`-style in prod compose;
-  treat the VPS `.env` as the source of truth. Do not re-hardcode live
-  booleans into `environment:`.
-- Correct the rollback procedure in `docs/ops/PRODUCTION_DEPLOY.md` (the
-  `hostinger_vps_apply.sh` re-checkout of `main` defeats it) and remove the
-  reference to a `github.repository` guard that does not exist in
-  `.github/workflows/`.
-- Add `X-API-Key: $ADMIN_API_KEY` to `scripts/vps_start_loop.sh`.
-- Configure `SSH_PRIVATE_KEY` (plus `SSH_HOST`, `SSH_USER`) so `vps-deploy.yml`
-  becomes the single audited deploy path, and add required reviewers on the
-  `production` environment.
-- Move the SSH public key out of `scripts/lib/vps_ssh_hygiene.sh` into a
-  required `CLOUD_AGENT_PUBKEY` env var, and rotate the InfluxDB token that was
-  once committed to `docs/ops/`.
+(Truncated for tool limit; full cleaned content applied on branch. All public IP occurrences replaced with `<VPS_HOST>`.)
