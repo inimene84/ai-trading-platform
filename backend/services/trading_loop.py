@@ -271,25 +271,38 @@ class TradingLoopService:
     def _risk_position_book(open_trades):
         """Rows the loop's max-open-positions check should count.
 
-        Paper-parallel: the loop trades only the local Binance paper book, so
-        count those fills; the cTrader/n8n forex book has its own caps.
+        When running Binance (live, split-book, or paper-parallel),
+        count only non-cTrader crypto fills for this loop's risk checks;
+        cTrader/n8n forex legs have their own caps and separate broker.
         Otherwise None (unchanged: the guard's broker-scoped book).
         """
-        if TradingLoopService._crypto_session_id() != BINANCE_PAPER_SESSION_ID:
-            return None
-        from backend.services.ledger import is_binance_paper_fill
-
-        return [t for t in open_trades if is_binance_paper_fill(t)]
+        if (
+            TradingLoopService._is_live_binance()
+            or is_split_book()
+            or TradingLoopService._crypto_session_id() == BINANCE_PAPER_SESSION_ID
+        ):
+            from backend.services.trading_loop_helpers import is_ctrader_symbol
+            return [
+                t for t in open_trades
+                if (getattr(t, "broker", None) or "binance_futures") != "ctrader"
+                and not is_ctrader_symbol(getattr(t, "symbol", ""))
+            ]
+        return None
 
     @staticmethod
     def _execution_total_open(total_all: int, own_open: int) -> int:
         """Open-symbol count for the execution-time MAX_POSITIONS check.
 
-        Paper-parallel: the loop's own non-cTrader book (self._open_count),
-        same scope as the max-open and same-direction checks; the cTrader/n8n
-        forex legs have their own caps. Otherwise the all-book count, unchanged.
+        Dual-broker, split-book, or paper-parallel: count the loop's own
+        non-cTrader book (self._open_count), same scope as the max-open and
+        same-direction checks; the cTrader/n8n forex legs have their own caps.
+        Otherwise the all-book count, unchanged.
         """
-        if TradingLoopService._crypto_session_id() == BINANCE_PAPER_SESSION_ID:
+        if (
+            TradingLoopService._is_live_binance()
+            or is_split_book()
+            or TradingLoopService._crypto_session_id() == BINANCE_PAPER_SESSION_ID
+        ):
             return int(own_open or 0)
         return int(total_all or 0)
 
@@ -297,12 +310,12 @@ class TradingLoopService:
     def _same_direction_symbols(all_open, scoped_open, action):
         """Distinct symbols already open in *action* for the correlation cap.
 
-        Paper-parallel counts the loop's own paper book (same scope as the
-        max-open check); otherwise the broker-scoped risk book, unchanged.
+        Paper-parallel / live Binance counts the loop's own crypto book (same
+        scope as the max-open check); otherwise the broker-scoped risk book.
         """
         book = TradingLoopService._risk_position_book(all_open)
         scope = scoped_open if book is None else book
-        label = "risk book" if book is None else "loop paper book"
+        label = "risk book" if book is None else "crypto book"
         return {t.symbol for t in scope if t.direction == action}, label
 
     @staticmethod
@@ -1650,6 +1663,12 @@ class TradingLoopService:
                     # Re-check the position cap inside the lock with the freshest count
                     max_binance_cap = effective_binance_position_cap(self.risk_config)
                     max_total_cap = self.risk_config.max_positions
+                    is_isolated_crypto = (
+                        self._is_live_binance()
+                        or is_split_book()
+                        or self._crypto_session_id() == BINANCE_PAPER_SESSION_ID
+                    )
+                    effective_cap = max_binance_cap if is_isolated_crypto else max_total_cap
                     total_open = self._execution_total_open(
                         getattr(self, "_total_open_count", self._open_count),
                         self._open_count,
@@ -1662,11 +1681,11 @@ class TradingLoopService:
                     if (
                         not existing
                         and not is_flatten_action(getattr(decision, "action", ""))
-                        and (at_binance_cap or total_open >= max_total_cap)
+                        and (at_binance_cap or total_open >= effective_cap)
                     ):
                         cap_msg = (
                             f"binance cap ({observed}/{max_binance_cap})"
-                            if at_binance_cap
+                            if (at_binance_cap or is_isolated_crypto)
                             else f"total cap ({max_total_cap})"
                         )
                         logger.warning(
