@@ -2,7 +2,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from backend.security import admin_auth_enabled, is_sensitive_request, validate_admin_request
+from backend.security import AUTH_ENV_VARS, admin_auth_enabled, is_sensitive_request, validate_admin_request
 from backend.main import validate_live_startup_security
 
 
@@ -12,7 +12,8 @@ def _req(method: str, path: str) -> Request:
 
 
 def test_admin_auth_disabled_without_env(monkeypatch):
-    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    for name in AUTH_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     assert admin_auth_enabled() is False
     validate_admin_request(_req("POST", "/trading/loop/start"))
 
@@ -21,6 +22,7 @@ def test_sensitive_trading_mutations(monkeypatch):
     monkeypatch.setenv("ADMIN_API_KEY", "secret")
     assert is_sensitive_request(_req("POST", "/trading/loop/start")) is True
     assert is_sensitive_request(_req("GET", "/trading/status")) is True
+    assert is_sensitive_request(_req("GET", "/trading/positions")) is True
     assert is_sensitive_request(_req("GET", "/trading/strategies")) is False
 
 

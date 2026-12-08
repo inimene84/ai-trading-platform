@@ -6,7 +6,8 @@ entries; open legs keep their broker SL/TP and normal management.
 Env overrides (comma-separated; set to ``none`` to clear a list):
 
 * ``CTRADER_DISABLED_STRATEGIES`` — default ``MOMENTUM_TREND_PULSE``
-* ``CTRADER_SYMBOL_BLOCKLIST``    — default ``XAUUSD,XAGUSD``
+* ``CTRADER_SYMBOL_BLOCKLIST``    — default ``XAUUSD,XAGUSD``; metal entries also
+  require explicit opt-in via ``CTRADER_INCLUDE_METALS=true`` (default ``false``).
 * ``BINANCE_BASE_BLOCKLIST``      — default ``CELR,AGT,ICNT,ONE,AKE,BULLA,EPIC``
   (base assets; matches every USDT/USDC/BUSD quote)
 * ``BINANCE_ORPHAN_ADOPTION``     — default ``false``: exchange legs opened
@@ -18,6 +19,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from backend.services.multi_asset_bars import classify_symbol
 from backend.services.symbol_aliases import crypto_perp_base
 
 DEFAULT_CTRADER_DISABLED_STRATEGIES = "MOMENTUM_TREND_PULSE"
@@ -43,6 +45,12 @@ def ctrader_disabled_strategies() -> frozenset[str]:
 
 def ctrader_symbol_blocklist() -> frozenset[str]:
     return _csv_env("CTRADER_SYMBOL_BLOCKLIST", DEFAULT_CTRADER_SYMBOL_BLOCKLIST)
+
+
+def ctrader_metals_enabled() -> bool:
+    return (os.getenv("CTRADER_INCLUDE_METALS", "false") or "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
 
 def binance_base_blocklist() -> frozenset[str]:
@@ -78,6 +86,8 @@ def entry_block_reason(
     """Why a NEW entry is refused, or None. Never applies to exits."""
     if _is_ctrader(broker):
         sym = _norm_ctrader_symbol(symbol)
+        if classify_symbol(sym) == "metal" and not ctrader_metals_enabled():
+            return "BLOCKLIST — metals are disabled for new cTrader entries (CTRADER_INCLUDE_METALS=false)"
         if sym in ctrader_symbol_blocklist():
             return f"BLOCKLIST — {sym} is blocked for new cTrader entries (CTRADER_SYMBOL_BLOCKLIST)"
         strat = str(strategy or "").strip().upper()
