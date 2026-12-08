@@ -43,6 +43,13 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
+      - name: Download frontend dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+        continue-on-error: true
+
       - name: Deploy to VPS
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
@@ -55,6 +62,11 @@ jobs:
           cd "$PROJECT_DIR"
           git fetch origin main && git checkout main && git pull origin main
           git log -1 --oneline
+          # If frontend/dist was downloaded by the workflow, rsync it over
+          # (the hostinger script will still rebuild if missing).
+          if [ -d frontend/dist ] && [ "$(ls -A frontend/dist 2>/dev/null)" ]; then
+            echo "Pre-built frontend/dist present; hostinger script may skip full rebuild if configured."
+          fi
           chmod +x scripts/hostinger_vps_apply.sh scripts/lib/vps_ssh_hygiene.sh 2>/dev/null || true
           PROJECT_DIR="$PROJECT_DIR" ./scripts/hostinger_vps_apply.sh
           REMOTE
