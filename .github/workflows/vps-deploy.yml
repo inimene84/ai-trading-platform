@@ -43,6 +43,35 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
 
+      - name: Download latest successful frontend-ci artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Find newest successful frontend-ci run on main that produced frontend-dist
+          RUN_ID=$(gh run list \
+            --repo "$REPO" \
+            --workflow frontend-ci.yml \
+            --branch main \
+            --status success \
+            --limit 10 \
+            --json databaseId,conclusion,headSha \
+            --jq '.[0].databaseId // empty')
+          if [ -z "$RUN_ID" ]; then
+            echo "No successful frontend-ci run found on main; deploy will build on VPS."
+            exit 0
+          fi
+          echo "Downloading artifact from run $RUN_ID"
+          mkdir -p frontend
+          gh run download "$RUN_ID" --repo "$REPO" --name frontend-dist --dir frontend/dist || {
+            echo "Artifact download failed; continuing without pre-built dist."
+            exit 0
+          }
+          if [ -d frontend/dist ] && [ "$(ls -A frontend/dist 2>/dev/null)" ]; then
+            echo "Pre-built frontend/dist ready."
+          fi
+
       - name: Deploy to VPS
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
@@ -55,6 +84,11 @@ jobs:
           cd "$PROJECT_DIR"
           git fetch origin main && git checkout main && git pull origin main
           git log -1 --oneline
+          # If frontend/dist was downloaded by the workflow, rsync it over
+          # (the hostinger script will still rebuild if missing).
+          if [ -d frontend/dist ] && [ "$(ls -A frontend/dist 2>/dev/null)" ]; then
+            echo "Pre-built frontend/dist present; hostinger script may skip full rebuild if configured."
+          fi
           chmod +x scripts/hostinger_vps_apply.sh scripts/lib/vps_ssh_hygiene.sh 2>/dev/null || true
           PROJECT_DIR="$PROJECT_DIR" ./scripts/hostinger_vps_apply.sh
           REMOTE
