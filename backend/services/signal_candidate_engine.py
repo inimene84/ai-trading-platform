@@ -904,6 +904,41 @@ class SignalCandidateEngine:
             return True
         return False
 
+    def _ensure_fresh_ctrader_equity(self, max_age: float) -> Optional[float]:
+        """Return the cTrader snapshot age after trying to refresh a stale one.
+
+        When the snapshot is older than max_age, send one read-only
+        ProtoOATraderReq and wait at most CTRADER_EQUITY_WAIT_SEC (default 3)
+        for the answer. Returns the (possibly new) age, or None if unknown.
+        """
+        age_fn = getattr(ctrader_service, "balance_age_sec", None)
+        if not callable(age_fn):
+            return None
+        age = age_fn()
+        if age is None or age <= max_age:
+            return age
+        refresh = getattr(ctrader_service, "request_balance_refresh", None)
+        if not callable(refresh):
+            return age
+        since = float(getattr(ctrader_service, "_balance_updated_at", 0.0) or 0.0)
+        requested = refresh()
+        try:
+            wait = float(os.getenv("CTRADER_EQUITY_WAIT_SEC", "3") or 3)
+        except ValueError:
+            wait = 3.0
+        wait = max(0.0, min(wait, 10.0))
+        waiter = getattr(ctrader_service, "wait_for_balance_update", None)
+        if requested and wait > 0 and callable(waiter):
+            try:
+                if waiter(since if isinstance(since, (int, float)) else 0.0, wait) is True:
+                    new_age = age_fn()
+                    logger.info("cTrader equity refreshed before sizing (age %.0fs -> %s)",
+                                age, "n/a" if new_age is None else f"{new_age:.0f}s")
+                    return new_age
+            except Exception as e:
+                logger.debug("cTrader equity wait failed: %s", e)
+        return age_fn()
+
     def _account_equity(self) -> float:
         """Live cTrader equity when connected; otherwise a conservative fallback.
 
@@ -911,17 +946,13 @@ class SignalCandidateEngine:
         that sized 0.10 lots on a ~$159 IC Markets book.
         """
         try:
-            equity = float(getattr(ctrader_service, "equity", 0) or 0)
-            age_fn = getattr(ctrader_service, "balance_age_sec", None)
-            age = age_fn() if callable(age_fn) else None
             max_age = float(os.getenv("CTRADER_EQUITY_MAX_AGE_SEC", "900") or 900)
+            # Refresh a stale snapshot (read-only) and wait briefly for it.
+            age = self._ensure_fresh_ctrader_equity(max_age)
+            equity = float(getattr(ctrader_service, "equity", 0) or 0)
             if equity > 0 and age is not None and age > max_age:
-                # Snapshot is only taken at account auth; never size a new
-                # trade off an old one. Ask for a fresh one (read-only) and
-                # use the conservative fallback until it arrives.
-                refresh = getattr(ctrader_service, "request_balance_refresh", None)
-                if callable(refresh):
-                    refresh()
+                # Still stale after the bounded wait: never size a new trade
+                # off an old snapshot; use the conservative fallback.
                 fallback = float(os.getenv("CTRADER_FALLBACK_EQUITY", "150"))
                 logger.warning(
                     "cTrader equity snapshot is %.0fs old (> %.0fs); sizing on min(snapshot, "
@@ -2412,6 +2443,17 @@ class SignalCandidateEngine:
                         f"[{cand_sym}] Candidate {candidate_id} permanent broker reject "
                         f"#{cand['reject_count']}; not retrying for {cool}s: {err_text or msg}"
                     )
+
+            if success:
+                # DEVILS_ADVOCATE_LOG_ONLY (demo/paper only): AFTER the order was sent,
+                # fire-and-forget one cheap LLM review arguing against it. Never blocks
+                # or alters the order; off by default; swallows all errors.
+                try:
+                    from backend.services import devils_advocate
+
+                    devils_advocate.review_candidate_entry(cand, order_id=order_id, quantity=qty)
+                except Exception as _da_err:
+                    logger.debug("devils_advocate hook failed: %s", _da_err)
 
             return {
                 "success": success,

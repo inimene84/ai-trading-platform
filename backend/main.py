@@ -323,6 +323,19 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("ℹ Postmortem poller disabled (POSTMORTEM_ENABLED=false)")
 
+    # 11. TREND_D1_ENSEMBLE paper sleeve (daily BTC/ETH trend; simulated ledger only, never places orders)
+    if os.getenv("TREND_D1_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        from backend.services.trend_d1 import TrendD1Config, TrendD1Sleeve
+        try:
+            _trend_d1 = TrendD1Sleeve(TrendD1Config.from_env())
+            task = asyncio.create_task(run_supervised_task("Trend D1 Paper Sleeve", _trend_d1.run_loop))
+            background_tasks.append(task)
+            logger.info("✓ TREND_D1 paper sleeve scheduled under supervisor (paper-only, no orders)")
+        except ValueError as exc:
+            logger.error("TREND_D1 not started: invalid configuration: %s", exc)
+    else:
+        logger.info("ℹ TREND_D1 paper sleeve disabled (TREND_D1_ENABLED=false)")
+
     yield
 
 

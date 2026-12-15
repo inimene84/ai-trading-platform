@@ -1850,6 +1850,28 @@ class TradingLoopService:
                             )
                         except Exception as _ie:
                             logger.warning(f"  [ {symbol} ] InfluxDB write_trade failed: {_ie}")
+
+                        # DEVILS_ADVOCATE_LOG_ONLY (paper only): AFTER the order is filled,
+                        # fire-and-forget one cheap LLM review that argues against the entry.
+                        # Never blocks/changes anything; off by default; swallows all errors.
+                        try:
+                            from backend.services import devils_advocate
+
+                            devils_advocate.review_binance_paper_entry(
+                                symbol=symbol, direction=decision.action,
+                                entry_price=filled_px, stop_loss=decision.stop_loss,
+                                take_profit=decision.take_profit, quantity=filled_qty,
+                                strategy=self._strategy_name, confidence=decision.confidence,
+                                reason=getattr(decision, "reasoning", None),
+                                order_id=order_result.order_id, trade_id=getattr(trade, "id", None),
+                                extra={
+                                    "is_pyramid": bool(getattr(decision, "is_pyramid", False)) or None,
+                                    "kelly_multiplier": getattr(decision, "kelly_multiplier", None),
+                                    "eval_reason": (ev.get("reason") if isinstance(ev, dict) else None),
+                                },
+                            )
+                        except Exception as _da_err:
+                            logger.debug("devils_advocate hook failed: %s", _da_err)
                 elif decision and order_result:
                     signal_status = "skipped"
                     fail_msg = order_result.message or "unknown"

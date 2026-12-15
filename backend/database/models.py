@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, Text, Boolean, JSON, ForeignKey, Float, UniqueConstraint, Index
+from sqlalchemy import BigInteger, Column, Integer, String, DateTime, Text, Boolean, JSON, ForeignKey, Float, UniqueConstraint, Index
 from sqlalchemy.sql import func
 from .connection import Base
 
@@ -697,5 +697,110 @@ class DecisionOutcome(Base):
     )
 
 
+# ═══ TREND_D1_ENSEMBLE: isolated paper sleeve (daily BTC/ETH Donchian trend) ═══
+# These tables are written ONLY by backend/services/trend_d1.py. They are
+# deliberately separate from `trades` / paper_* so the sleeve can never be
+# picked up by position caps, closers, syncers or live order paths.
+
+class TrendD1State(Base):
+    """One row per (variant, symbol) sub-account of the paper sleeve (current state)."""
+    __tablename__ = "trend_d1_state"
+
+    variant = Column(String(12), primary_key=True)                # A | Z9 | BENCH | SHORT4
+    symbol = Column(String(20), primary_key=True)
+    cash = Column(Float, nullable=False, default=0.0)
+    units = Column(Float, nullable=False, default=0.0)            # signed base units, long-only => >= 0
+    target_weight = Column(Float, nullable=False, default=0.0)    # band-filtered notional/equity target
+    start_equity = Column(Float, nullable=False, default=0.0)
+    peak_equity = Column(Float, nullable=False, default=0.0)
+    last_equity = Column(Float, nullable=False, default=0.0)      # equity at last marked daily close
+    last_marked_date = Column(String(10), nullable=True)          # YYYY-MM-DD (UTC daily bar that was last marked)
+    last_decision_date = Column(String(10), nullable=True)        # last closed bar the decision was taken on
+    started_date = Column(String(10), nullable=True)
+    trip_id = Column(Integer, nullable=False, default=0)
+    trip_start_cash = Column(Float, nullable=True)
+    funding_cursor_ms = Column(BigInteger, nullable=True)            # last funding event (ms) already accrued
+    bt_p5_90d = Column(Float, nullable=True)                      # backtest 5th pct of rolling-90d return (replay history)
+    halted = Column(Boolean, nullable=False, default=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class TrendD1Fill(Base):
+    """Simulated paper fill (ENTRY/ADD/REDUCE/EXIT). Never sent to any broker."""
+    __tablename__ = "trend_d1_fills"
+
+    id = Column(Integer, primary_key=True, index=True)
+    ts = Column(DateTime(timezone=True), nullable=False, index=True)
+    variant = Column(String(12), nullable=False, default="A", index=True)
+    symbol = Column(String(20), nullable=False, index=True)
+    action = Column(String(12), nullable=False)       # ENTRY | ADD | REDUCE | EXIT
+    bootstrap = Column(Boolean, nullable=False, default=False)
+    qty = Column(Float, nullable=False)               # signed delta units
+    ref_price = Column(Float, nullable=False)         # price the sizing used
+    fill_price = Column(Float, nullable=False)        # after adverse slippage
+    fee = Column(Float, nullable=False, default=0.0)
+    weight_before = Column(Float, nullable=False, default=0.0)
+    weight_after = Column(Float, nullable=False, default=0.0)
+    equity = Column(Float, nullable=False, default=0.0)
+    trip_id = Column(Integer, nullable=False, default=0)
+    trip_pnl = Column(Float, nullable=True)           # set on EXIT (net of fees and funding)
+
+
+class TrendD1Daily(Base):
+    """Daily paper-vs-backtest tracking row (one per symbol per closed UTC day)."""
+    __tablename__ = "trend_d1_daily"
+    __table_args__ = (UniqueConstraint("variant", "symbol", "date", name="uq_trend_d1_daily_variant_symbol_date"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    variant = Column(String(12), nullable=False, default="A", index=True)
+    symbol = Column(String(20), nullable=False, index=True)
+    date = Column(String(10), nullable=False, index=True)    # YYYY-MM-DD, the daily bar being marked
+    close = Column(Float, nullable=False)
+    target_weight = Column(Float, nullable=False, default=0.0)   # weight held DURING this day (paper)
+    replay_weight = Column(Float, nullable=False, default=0.0)   # backtest weight for the same day
+    equity = Column(Float, nullable=False)
+    paper_ret = Column(Float, nullable=False, default=0.0)
+    replay_ret = Column(Float, nullable=True)
+    delta_bp = Column(Float, nullable=True)                  # (paper - replay) * 1e4
+    fees = Column(Float, nullable=False, default=0.0)        # fees paid on fills that fell in this day
+    funding_paid = Column(Float, nullable=False, default=0.0)  # real Binance funding paid (+ = paid)
+    replay_funding_assumed = Column(Float, nullable=True)    # funding assumed by the backtest (fraction of equity)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class DevilsAdvocateEvent(Base):
+    """One log-only "devil's advocate" LLM review of a paper/demo entry.
+
+    Written AFTER the order was submitted; never read by the trading path.
+    ``status`` is ok | timeout | error | parse_error | empty; only ``ok`` rows carry a verdict.
+    ``trade_id`` / ``order_id`` link the Trade row whose real PnL scores the verdict later
+    (see services/devils_advocate.devils_advocate_report).
+    """
+    __tablename__ = "devils_advocate_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    route = Column(String(24), nullable=False, index=True)        # binance_paper | ctrader_demo
+    mode = Column(String(12), nullable=True)                      # paper | demo
+    symbol = Column(String(20), nullable=False, index=True)
+    direction = Column(String(10), nullable=False)
+    strategy = Column(String(60), nullable=True)
+    entry_price = Column(Float, nullable=True)
+    stop_loss = Column(Float, nullable=True)
+    take_profit = Column(Float, nullable=True)
+    quantity = Column(Float, nullable=True)
+    risk_usd = Column(Float, nullable=True)                       # 1R in account currency
+    signal_id = Column(String(64), nullable=True, index=True)     # candidate id (cTrader path)
+    order_id = Column(String(100), nullable=True, index=True)
+    trade_id = Column(Integer, nullable=True, index=True)         # Trade.id
+    model = Column(String(80), nullable=True)
+    latency_ms = Column(Float, nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)                # estimated (chars/4)
+    completion_tokens = Column(Integer, nullable=True)            # estimated (chars/4)
+    cost_usd = Column(Float, nullable=True)                       # estimate from env rates (default 0)
+    status = Column(String(16), nullable=False, default="ok", index=True)
+    verdict = Column(String(8), nullable=True, index=True)        # take | caution | skip
+    risk_score = Column(Integer, nullable=True)                   # 0-100
+    contra_case = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    context = Column(JSON, nullable=True)                         # inputs the model saw

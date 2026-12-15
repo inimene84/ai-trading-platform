@@ -18,6 +18,7 @@ from backend.routes.telemetry import router as telemetry_router
 from backend.routes.backtest import router as backtest_router
 from backend.routes.sentry import router as sentry_router
 from backend.routes.signals import router as signals_router
+from backend.routes.devils_advocate import router as devils_advocate_router
 from backend.routes.assistant import router as assistant_router
 from backend.routes.agents import router as agents_router
 from backend.routes.sentiment import router as sentiment_router
@@ -31,6 +32,7 @@ from backend.routes.jev_pipeline import router as jev_pipeline_router
 from backend.routes.control_plane import router as control_plane_router
 from backend.routes.ingestion import router as ingestion_router
 from backend.routes.desk import router as desk_router
+from backend.routes.trend_d1 import router as trend_d1_router
 
 # Main API router
 api_router = APIRouter()
@@ -89,5 +91,7 @@ api_router.include_router(ingestion_router, prefix="/api", tags=["ingestion-api"
 api_router.include_router(desk_router, tags=["desk"])
 api_router.include_router(desk_router, prefix="/api", tags=["desk-api"])
 
-
-
+api_router.include_router(devils_advocate_router, tags=["devils-advocate"])
+api_router.include_router(devils_advocate_router, prefix="/api", tags=["devils-advocate-api"])
+api_router.include_router(trend_d1_router, tags=["trend-d1"])
+api_router.include_router(trend_d1_router, prefix="/api", tags=["trend-d1-api"])

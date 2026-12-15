@@ -1759,6 +1759,7 @@ class CTraderService(BrokerService):
                 self._retry_correct_host = False
                 self._tried_alt_host_after_token_invalid = False
                 logger.info("cTrader connected and authenticated successfully!")
+                self.start_equity_refresh_timer()
                 return True
             alt = self.alt_host_after_token_invalid(
                 host,
@@ -1859,6 +1860,62 @@ class CTraderService(BrokerService):
         except Exception as e:
             logger.debug("cTrader balance refresh request failed: %s", e)
             return False
+
+    def start_equity_refresh_timer(self) -> bool:
+        """Start (once) a daemon thread that re-requests ProtoOATraderRes on a timer.
+
+        The balance snapshot was only taken at account auth, so sizing hit the
+        900s staleness guard (101 warnings / 48h on 13-15 Dec). Every
+        CTRADER_EQUITY_REFRESH_SEC (default 480) we send a read-only
+        ProtoOATraderReq via reactor.callFromThread (Twisted-safe). The thread
+        never touches the socket directly and never places orders.
+        """
+        lock = getattr(self, "_equity_timer_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._equity_timer_lock = lock
+        with lock:
+            t = getattr(self, "_equity_timer_thread", None)
+            if t is not None and t.is_alive():
+                return False
+            try:
+                interval = float(os.getenv("CTRADER_EQUITY_REFRESH_SEC", "480") or 480)
+            except ValueError:
+                interval = 480.0
+            if interval <= 0:
+                logger.info("cTrader equity timer disabled (CTRADER_EQUITY_REFRESH_SEC<=0)")
+                return False
+            interval = max(30.0, interval)
+            stop = threading.Event()
+            self._equity_timer_stop = stop
+
+            def _loop():
+                while not stop.wait(interval):
+                    try:
+                        age = self.balance_age_sec()
+                        if self.request_balance_refresh(min_interval_sec=min(60.0, interval / 2)):
+                            logger.info(
+                                "cTrader equity timer: refresh requested (snapshot age %s)",
+                                "n/a" if age is None else f"{age:.0f}s",
+                            )
+                    except Exception as e:  # never let the timer die
+                        logger.debug("cTrader equity timer error: %s", e)
+
+            t = threading.Thread(target=_loop, daemon=True, name="ctrader-equity-timer")
+            self._equity_timer_thread = t
+            t.start()
+            logger.info("cTrader equity timer started (every %.0fs)", interval)
+            return True
+
+    def wait_for_balance_update(self, since: float, timeout: float) -> bool:
+        """Block up to timeout seconds for a ProtoOATraderRes newer than since (monotonic)."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if float(getattr(self, "_balance_updated_at", 0.0) or 0.0) > since:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def get_balance(self) -> Dict[str, Any]:
         """Fetch current balance, equity, and margin."""
