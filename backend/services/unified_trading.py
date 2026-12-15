@@ -617,6 +617,31 @@ class PaperTradingEngine:
 
     # ── Positions ───────────────────────────────────────────────────────────
 
+    def drop_position_leg(self, portfolio_id: str, symbol: str, side: str) -> float:
+        """Remove a phantom paper leg (no fill, no PnL). Returns the dropped quantity.
+
+        Paper-only reconciliation helper: used when the local paper book holds a
+        leg that has no open DB trade (e.g. the DB trade was closed by SL/TP sync
+        but the in-memory leg was never flattened).
+        """
+        leg = "long" if str(side).lower() in ("long", "buy") else "short"
+        with self._lock:
+            pf = self._portfolios.get(portfolio_id)
+            if not pf:
+                return 0.0
+            pos = pf.get("positions", {}).get(symbol)
+            if not pos:
+                return 0.0
+            qty = float(pos.get(leg) or 0.0)
+            if qty <= 0:
+                return 0.0
+            pos[leg] = 0
+            pos[f"{leg}_cost_basis"] = 0.0
+            if leg == "short":
+                pos["short_margin_used"] = 0.0
+            self._recompute_margin_used(pf)
+            return qty
+
     def get_positions(self, portfolio_id: str) -> List[BrokerPosition]:
         with self._lock:
             pf = self._portfolios.get(portfolio_id)
@@ -914,6 +939,13 @@ class UnifiedTrading:
         if sess and sess.paper_portfolio_id:
             return self._paper.get_portfolio(sess.paper_portfolio_id)
         return None
+
+    def drop_paper_position_leg(self, symbol: str, side: str,
+                                session_id: Optional[str] = None) -> float:
+        sess = self.get_session(session_id)
+        if sess and sess.paper_portfolio_id:
+            return self._paper.drop_position_leg(sess.paper_portfolio_id, symbol, side)
+        return 0.0
 
     def get_paper_positions(self, session_id: Optional[str] = None) -> List[BrokerPosition]:
         sess = self.get_session(session_id)

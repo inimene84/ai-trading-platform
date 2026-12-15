@@ -5,6 +5,7 @@ Runs as a background asyncio task, scanning markets and generating signals/trade
 
 import asyncio
 import os
+import time
 import structlog
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict
@@ -373,6 +374,11 @@ class TradingLoopService:
         if getattr(self, "_cycle_positions_ok", True) is False:
             return True, None, "could not read exchange positions (fail-closed)"
         live_pos = getattr(self, "_cycle_positions", None)
+        if live_pos is not None and not self._is_live_binance():
+            # Paper book: only legs backed by an open DB trade are real
+            # positions; phantom legs inflated the cluster count (5 > 3 with
+            # 0 open symbols on 13-15 Dec).
+            live_pos = self._paper_legs_with_db_trade(live_pos)
         if live_pos is not None:
             open_pos = positions_from_objects(live_pos)
         else:
@@ -515,6 +521,93 @@ class TradingLoopService:
         if equity <= float(self.risk_config.kill_floor_usdt):
             return "halt"
         return "ok"
+
+    @staticmethod
+    def _open_db_trade_symbols() -> set | None:
+        """Upper-cased symbols of open/filled non-cTrader DB trades; None if unreadable."""
+        try:
+            from backend.database.connection import SessionLocal
+            from backend.database.models import Trade
+
+            db = SessionLocal()
+            try:
+                rows = db.query(Trade.symbol, Trade.broker).filter(
+                    Trade.status.in_(["open", "filled"])
+                ).all()
+            finally:
+                db.close()
+            return {
+                str(sym or "").upper() for sym, broker in rows
+                if sym and str(broker or "").lower() != "ctrader"
+            }
+        except Exception as e:
+            logger.warning(f"Could not read open DB trades for paper reconcile: {e}")
+            return None
+
+    @staticmethod
+    def _leg_has_db_trade(leg_symbol: str, db_syms: set) -> bool:
+        return any(same_crypto_perp_leg(leg_symbol, s) for s in db_syms)
+
+    def _paper_legs_with_db_trade(self, legs: list) -> list:
+        """Paper legs that are backed by an open DB trade (real open positions)."""
+        db_syms = self._open_db_trade_symbols()
+        if db_syms is None:
+            return list(legs or [])
+        return [p for p in (legs or []) if self._leg_has_db_trade(str(p.get("symbol") or ""), db_syms)]
+
+    def _reconcile_paper_phantom_legs(self, legs: list) -> list:
+        """Drop paper legs with no open DB trade after a grace period (paper book only).
+
+        The paper engine keeps legs in memory; when the DB trade is closed by the
+        SL/TP checker without a matching paper fill, the leg lingers forever,
+        blocks new entries ("open leg but no DB trade") and inflates the
+        PortfolioRiskManager crypto cluster count. Never runs on a live book.
+        """
+        if self._is_live_binance() or not legs:
+            return list(legs or [])
+        db_syms = self._open_db_trade_symbols()
+        if db_syms is None:
+            return list(legs)
+        try:
+            grace = float(os.getenv("PAPER_PHANTOM_LEG_GRACE_SEC", "600") or 600)
+        except ValueError:
+            grace = 600.0
+        seen = getattr(self, "_paper_orphan_seen", None)
+        if seen is None:
+            seen = {}
+            self._paper_orphan_seen = seen
+        now = time.time()
+        kept = []
+        live_keys = set()
+        for p in legs:
+            sym = str(p.get("symbol") or "")
+            side = str(p.get("side") or "")
+            key = (sym.upper(), side.upper())
+            if self._leg_has_db_trade(sym, db_syms):
+                kept.append(p)
+                continue
+            live_keys.add(key)
+            first = seen.setdefault(key, now)
+            if grace >= 0 and now - first >= grace:
+                try:
+                    dropped = UnifiedTrading().drop_paper_position_leg(
+                        sym, side, self._crypto_session_id()
+                    )
+                except Exception as e:
+                    logger.warning(f"  [ {sym} ] paper phantom leg drop failed: {e}")
+                    kept.append(p)
+                    continue
+                logger.warning(
+                    f"  [ {sym} ] paper phantom leg removed: {side} qty={dropped} "
+                    f"had no open DB trade for {now - first:.0f}s (paper book only)"
+                )
+                seen.pop(key, None)
+                continue
+            kept.append(p)
+        for key in list(seen):
+            if key not in live_keys:
+                seen.pop(key, None)
+        return kept
 
     def _paper_cycle_positions(self) -> list:
         """Map the local paper book to the loop's exchange-position shape."""
@@ -1045,7 +1138,9 @@ class TradingLoopService:
                 self._cycle_positions = []
                 self._cycle_positions_ok = False
         else:
-            self._cycle_positions = self._paper_cycle_positions()
+            self._cycle_positions = self._reconcile_paper_phantom_legs(
+                self._paper_cycle_positions()
+            )
             self._cycle_positions_ok = True
 
         # ── STEP 1A: Position Manager — Review ALL open positions for exits ──
