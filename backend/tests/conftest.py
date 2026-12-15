@@ -201,3 +201,16 @@ def db_session():
         session.close()
         app.dependency_overrides.pop(get_db, None)
 
+
+
+@pytest.fixture(autouse=True)
+def reset_ctrader_dispatch_guard():
+    """The engine singleton remembers recent dispatches (duplicate-entry guard);
+    clear it so one test's successful order does not skip the next test's."""
+    try:
+        from backend.services.signal_candidate_engine import signal_candidate_engine as _eng
+
+        _eng._recent_dispatch = {}
+    except Exception:
+        pass
+    yield

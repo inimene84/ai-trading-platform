@@ -2076,7 +2076,104 @@ class SignalCandidateEngine:
         return sessions[0].get("id")
 
     # ── Execution Dispatcher ────────────────────────────────────────────────
+    @staticmethod
+    def _ctrader_instrument_key(symbol: Any) -> str:
+        """One key per cTrader instrument: ETHUSD / ETHUSDT / ETHUSDC -> ETHUSD."""
+        sym = str(symbol or "").upper()
+        try:
+            from backend.services.ctrader_crypto import map_to_ic_crypto
+
+            mapped = map_to_ic_crypto(sym)
+            if mapped:
+                return str(mapped).upper()
+        except Exception:
+            pass
+        try:
+            norm = ctrader_service.normalize_symbol_name(sym)
+            if norm:
+                return str(norm).upper()
+        except Exception:
+            pass
+        return sym
+
+    def _execution_lock(self, key: str) -> asyncio.Lock:
+        locks = getattr(self, "_exec_locks", None)
+        if locks is None:
+            locks = {}
+            self._exec_locks = locks
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = 0
+        return locks.setdefault((loop_id, key), asyncio.Lock())
+
+    def _ctrader_instrument_guard(self, cand: Dict[str, Any], key: str) -> Optional[str]:
+        """Re-check, under the per-instrument lock, that no position/dispatch exists."""
+        recent = getattr(self, "_recent_dispatch", None) or {}
+        try:
+            guard_sec = float(os.getenv("CTRADER_DISPATCH_GUARD_SEC", "90") or 90)
+        except ValueError:
+            guard_sec = 90.0
+        last = recent.get(key)
+        if last is not None and guard_sec > 0:
+            age = time.monotonic() - last
+            if age < guard_sec:
+                return (
+                    f"DUPLICATE_GUARD — {key} order dispatched {age:.1f}s ago; "
+                    "one position per instrument."
+                )
+        inst = key.split(":", 1)[-1]
+        try:
+            open_keys = {self._ctrader_instrument_key(s) for s in self._open_ctrader_symbols()}
+        except Exception:
+            open_keys = set()
+        if inst in open_keys:
+            return f"Already have an open cTrader position in {inst} (alias of {cand.get('symbol')})."
+        return None
+
     async def execute_candidate(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
+        """Serialize execution per instrument so two candidates (e.g. ETHUSD and
+        ETHUSDT, or two concurrent HTTP calls) cannot both pass the open-position
+        checks and dispatch twice in the same second (13 Dec 02:01, 14 Dec 14:36 CET).
+        """
+        cand = self.candidates.get(candidate_id)
+        if not cand:
+            return await self._execute_candidate_impl(candidate_id, force)
+        broker = str(cand.get("broker") or "")
+        sym = str(cand.get("symbol") or "").upper()
+        if broker == "ctrader":
+            key = "ctrader:" + self._ctrader_instrument_key(sym)
+        elif broker == "binance_futures":
+            from backend.services.symbol_aliases import crypto_perp_base
+
+            key = "binance:" + (crypto_perp_base(sym) or sym)
+        else:
+            return await self._execute_candidate_impl(candidate_id, force)
+        async with self._execution_lock(key):
+            if (
+                broker == "ctrader"
+                and not force
+                and self.execution_config.get("one_position_per_symbol")
+            ):
+                guard = self._ctrader_instrument_guard(cand, key)
+                if guard:
+                    logger.warning(f"[{sym}] execute refused: {guard}")
+                    return {
+                        "success": False,
+                        "skipped": True,
+                        "candidate_id": candidate_id,
+                        "error": guard,
+                    }
+            result = await self._execute_candidate_impl(candidate_id, force)
+            if broker == "ctrader" and isinstance(result, dict) and result.get("success"):
+                recent = getattr(self, "_recent_dispatch", None)
+                if recent is None:
+                    recent = {}
+                    self._recent_dispatch = recent
+                recent[key] = time.monotonic()
+            return result
+
+    async def _execute_candidate_impl(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
         """Dispatch candidate trade signal through smart unified broker router."""
         cand = self.candidates.get(candidate_id)
         if not cand:
