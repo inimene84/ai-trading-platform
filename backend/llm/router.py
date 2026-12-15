@@ -1218,6 +1218,18 @@ def _provider_configured(cfg: ModelConfig) -> bool:
     return True
 
 
+def disabled_fallback_providers() -> set[str]:
+    """Providers switched off as fallbacks via LLM_FALLBACK_DISABLED (csv).
+
+    e.g. "kie,openrouter,openrouter-gemini,xai" (15 Dec 2026: xAI 403,
+    OpenRouter 402 out of credit, Kie returns empty / truncated output). Dead
+    hops burned the 30s callers' budget before the working OpenAI fallback.
+    Never applies to the primary.
+    """
+    raw = os.getenv("LLM_FALLBACK_DISABLED", "") or ""
+    return {p.strip().lower() for p in raw.split(",") if p.strip()}
+
+
 def build_provider_chain(task_type: str) -> list[tuple[str, ModelConfig]]:
     """Primary + configured fallbacks, with dead catalog ids remapped/skipped."""
     primary_cfg = pick_model(task_type)
@@ -1256,7 +1268,14 @@ def build_provider_chain(task_type: str) -> list[tuple[str, ModelConfig]]:
             continue
         seen.add(identity)
         configs_to_try.append((label, sanitized))
-    return _expand_kie_model_hops(configs_to_try)
+    chain = _expand_kie_model_hops(configs_to_try)
+    disabled = disabled_fallback_providers()
+    if disabled:
+        chain = [
+            item for idx, item in enumerate(chain)
+            if idx == 0 or item[1].provider.lower() not in disabled
+        ]
+    return chain
 
 
 async def call_llm_resilient_meta(
