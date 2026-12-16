@@ -19,9 +19,31 @@ class CryptoBacktestEngine:
         self.market_data = BinanceMarketDataService()
         self.risk_config = RiskConfig()
         
-        # Disable slow LLM API calls for backtesting to prevent massive delays/costs
-        os.environ["ENABLE_PERSONAS"] = "false"
-        self.decision_engine = DecisionEngine(self.risk_config)
+        # Disable live external/LLM gates on the backtest DecisionEngine instance
+        # without mutating global process env vars used by the live trading loop.
+        _override_keys = {
+            "ENABLE_PERSONAS": "false",
+            "ENABLE_KRONOS": "false",
+            "JESSE_ML_GATE_ENABLED": "false",
+            "SENTIMENT_FILTER_ENABLED": "false",
+        }
+        _prev_env = {k: os.environ.get(k) for k in _override_keys}
+        try:
+            os.environ.update(_override_keys)
+            self.decision_engine = DecisionEngine(self.risk_config)
+        finally:
+            for k, prev in _prev_env.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+
+        for _flag in ("enable_kronos", "enable_jesse_ml", "enable_personas"):
+            if hasattr(self.decision_engine, _flag):
+                setattr(self.decision_engine, _flag, False)
+        for _svc in ("opinion_layer", "risk_reviewer", "trade_memory", "finmem"):
+            if hasattr(self.decision_engine, _svc):
+                setattr(self.decision_engine, _svc, None)
         self.decision_engine.account_equity = initial_capital
         
         self.positions = {} # symbol -> {'entry_price', 'qty', 'direction', 'sl', 'tp', 'entry_time'}
