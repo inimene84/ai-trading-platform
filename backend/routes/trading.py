@@ -295,7 +295,7 @@ async def get_portfolio():
             if is_ctrader_connected or live_ctrader:
                 reconcile_ctrader_positions(db, live_ctrader, broker=ctrader_broker)
             elif live_ctrader:
-                upsert_ctrader_live_trades(db, live_ctrader)
+                upsert_ctrader_live_trades(db, live_ctrader, broker=ctrader_broker)
         except Exception as exc:
             logger.warning("cTrader live-book sync for portfolio failed: %s", exc)
 
@@ -953,7 +953,7 @@ async def get_positions():
             if is_ctrader_connected or live_ctrader:
                 reconcile_ctrader_positions(db, live_ctrader, broker=ctrader_broker)
             elif live_ctrader:
-                upsert_ctrader_live_trades(db, live_ctrader)
+                upsert_ctrader_live_trades(db, live_ctrader, broker=ctrader_broker)
         except Exception as exc:
             logger.warning("cTrader live-book sync for dashboard failed: %s", exc)
 

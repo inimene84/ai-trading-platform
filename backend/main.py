@@ -247,7 +247,14 @@ async def lifespan(app: FastAPI):
     background_tasks.append(task)
     logger.info("✓ Binance order poller task scheduled under supervisor")
 
-    # 2.5 cTrader Position Poller
+    # 2.5 cTrader Position Poller (clean up any simulated ghost opens first)
+    try:
+        from backend.services.ctrader_trade_sync import close_simulated_open_ctrader_trades
+        cleaned_sim = close_simulated_open_ctrader_trades(reason="Closed simulated orphan at startup")
+        if cleaned_sim:
+            logger.info(f"✓ Closed {cleaned_sim} simulated cTrader orphan row(s) at startup")
+    except Exception as _sim_err:
+        logger.warning(f"Simulated cTrader cleanup skipped: {_sim_err}")
     task = asyncio.create_task(run_supervised_task("cTrader Position Poller", start_ctrader_poller))
     background_tasks.append(task)
     logger.info("✓ cTrader position poller task scheduled under supervisor")

@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 
 _env_path = Path(__file__).resolve().parents[2] / ".env"
-load_dotenv(_env_path, override=True)
+load_dotenv(_env_path, override=False)
 
 
 def _read_env_direct(key, default=""):
@@ -83,7 +83,7 @@ class AIAnalysisService:
         )
 
     def reload_config(self):
-        load_dotenv(_env_path, override=True)
+        load_dotenv(_env_path, override=False)
         self.__init__()
 
     def _litellm_configured(self) -> bool:

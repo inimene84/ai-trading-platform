@@ -46,7 +46,9 @@ def test_gold_spec_lot_size_is_100_ounces():
 
 
 @pytest.mark.asyncio
-async def test_news_nzd_event_maps_to_nzdusd_not_gold():
+async def test_news_nzd_event_maps_to_nzdusd_not_gold(monkeypatch):
+    # Production .env blocks NZDUSD; this test is about the event->pair mapping.
+    monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")
     engine = signal_candidate_engine
     previous = dict(engine.candidates)
     engine.candidates.clear()

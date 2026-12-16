@@ -82,6 +82,7 @@ def persist_ctrader_execution(
     """Insert an open Trade row for a successful cTrader dispatch."""
     db = SessionLocal()
     try:
+        is_sim = str(order_id or "").startswith("sim_ct_") or "simulated" in str(notes or "").lower()
         trade = Trade(
             symbol=str(symbol).upper(),
             direction=str(direction).upper(),
@@ -96,7 +97,7 @@ def persist_ctrader_execution(
             broker_order_id=str(order_id) if order_id else None,
             broker_position_id=str(position_id) if position_id else None,
             notes=notes or "cTrader live execution",
-            mode=ctrader_trade_mode(),
+            mode="paper" if is_sim else ctrader_trade_mode(),
         )
         db.add(trade)
         db.commit()
@@ -189,6 +190,13 @@ def open_ctrader_db_positions() -> list:
     return found if found is not None else []
 
 
+def is_simulated_ctrader_trade(row: Any) -> bool:
+    """True when the row is a simulated fallback (sim_ct_*) with no broker position."""
+    notes = str(getattr(row, "notes", "") or "").lower()
+    order_id = str(getattr(row, "broker_order_id", "") or "")
+    return "simulated" in notes or order_id.startswith("sim_ct_")
+
+
 def close_simulated_open_ctrader_trades(*, reason: str = "simulated ghost cleanup") -> int:
     """Mark open simulated cTrader trades closed (no broker position)."""
     db = SessionLocal()
@@ -208,14 +216,9 @@ def close_simulated_open_ctrader_trades(*, reason: str = "simulated ghost cleanu
         )
         closed = 0
         for t in rows:
-            notes = (t.notes or "")
-            order_id = (t.broker_order_id or "")
-            is_sim = (
-                "simulated" in notes.lower()
-                or str(order_id).startswith("sim_ct_")
-            )
-            if not is_sim:
+            if not is_simulated_ctrader_trade(t):
                 continue
+            notes = (t.notes or "")
             t.status = "closed"
             t.closed_at = now
             t.exit_price = t.entry_price
@@ -256,6 +259,90 @@ def is_ctrader_close_deal(deal: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+def _deal_matches_row(deal: Optional[Dict[str, Any]], row: Any) -> bool:
+    """True when ``deal`` is a close deal that does not belong to a different PID."""
+    if not is_ctrader_close_deal(deal):
+        return False
+    row_pid = str(getattr(row, "broker_position_id", "") or "").strip()
+    deal_pid = str((deal or {}).get("position_id") or "").strip()
+    if row_pid and deal_pid and row_pid != deal_pid:
+        return False
+    return True
+
+
+def settle_simulated_ctrader_trades(db: Any, broker: Optional[Any] = None) -> int:
+    """Close simulated (sim_ct_*) rows on their OWN terms.
+
+    Sim rows have no broker position, so reconcile must not close them against
+    another trade's deal. They still have to leave the book eventually, else
+    one-position-per-symbol and the open-position cap would block that symbol
+    forever. Rule: SL/TP touched by the live mark -> close at that level;
+    older than SIM_MAX_HOLD_MIN (default 240) -> close at the mark (or entry
+    with pnl 0 when no mark exists).
+    """
+    import os
+
+    try:
+        max_hold = float(os.getenv("SIM_MAX_HOLD_MIN", "240") or 240) * 60.0
+    except (TypeError, ValueError):
+        max_hold = 240 * 60.0
+    now = datetime.now(timezone.utc)
+    rows = (
+        db.query(Trade)
+        .filter(Trade.status.in_(_OPEN_STATUSES), Trade.closed_at.is_(None))
+        .all()
+    )
+    settled = 0
+    for row in rows:
+        if not (is_ctrader_trade(row) and is_simulated_ctrader_trade(row)):
+            continue
+        direction = str(row.direction or "BUY").upper()
+        is_buy = direction in ("BUY", "LONG")
+        mark = None
+        if broker is not None:
+            try:
+                mark = broker.get_mark_price(str(row.symbol).upper(), direction)
+                mark = float(mark) if mark else None
+            except Exception:
+                mark = None
+        entry = float(row.entry_price or 0)
+        exit_px = None
+        reason = None
+        if mark and row.stop_loss and ((is_buy and mark <= float(row.stop_loss)) or (not is_buy and mark >= float(row.stop_loss))):
+            exit_px, reason = float(row.stop_loss), "SL"
+        elif mark and row.take_profit and ((is_buy and mark >= float(row.take_profit)) or (not is_buy and mark <= float(row.take_profit))):
+            exit_px, reason = float(row.take_profit), "TP"
+        else:
+            age = _row_age_sec(row, now)
+            if age is not None and age >= max_hold:
+                exit_px, reason = (mark or entry), "timeout"
+        if exit_px is None:
+            continue
+        pnl = 0.0
+        if entry > 0 and row.quantity and broker is not None:
+            try:
+                units_fn = getattr(broker, "units_per_lot", None)
+                units = float(row.quantity) * (
+                    float(units_fn(row.symbol)) if callable(units_fn)
+                    else float(getattr(broker, "CONTRACT_UNITS_PER_LOT", 100_000))
+                )
+                quote_pnl = (exit_px - entry) * units * (1 if is_buy else -1)
+                rate_raw = broker.quote_to_usd_rate(row.symbol, exit_px)
+                rate = float(rate_raw) if rate_raw else None
+                pnl = round(float(quote_pnl) * rate, 2) if rate else round(float(quote_pnl), 2)
+            except Exception:
+                pnl = 0.0
+        row.status = "closed"
+        row.closed_at = now
+        row.exit_price = exit_px
+        row.pnl = pnl
+        row.notes = ((row.notes or "") + f" | Simulated close ({reason}) on own mark").strip(" |")
+        settled += 1
+    if settled:
+        db.commit()
+    return settled
+
+
 def reconcile_ctrader_positions(
     db: Any,
     live_positions: Optional[List[Dict[str, Any]]] = None,
@@ -287,12 +374,21 @@ def reconcile_ctrader_positions(
 
     live_positions_list = list(live_positions or [])
 
+    try:
+        settle_simulated_ctrader_trades(db, broker)
+    except Exception as sim_exc:
+        logger.warning("Simulated cTrader settle failed: %s", sim_exc)
+        db.rollback()
+
     open_rows = (
         db.query(Trade)
         .filter(Trade.status.in_(_OPEN_STATUSES))
         .all()
     )
-    ctrader_open_rows = [row for row in open_rows if is_ctrader_trade(row)]
+    ctrader_open_rows = [
+        row for row in open_rows
+        if is_ctrader_trade(row) and not is_simulated_ctrader_trade(row)
+    ]
 
     by_pid = {
         str(row.broker_position_id): row
@@ -411,7 +507,7 @@ def reconcile_ctrader_positions(
                     )
                 except Exception:
                     deal = None
-            if is_ctrader_close_deal(deal):
+            if _deal_matches_row(deal, row):
                 confirmed.append(row)
         if not confirmed:
             logger.error(
@@ -445,7 +541,7 @@ def reconcile_ctrader_positions(
                     )
                 except Exception:
                     deal = None
-            if not is_ctrader_close_deal(deal):
+            if not _deal_matches_row(deal, row):
                 logger.info(
                     "cTrader sync: keeping trade %s (%s pos %s) open, %.0fs old inside %.0fs "
                     "fill grace and no close deal",
@@ -488,11 +584,13 @@ def reconcile_ctrader_positions(
             except Exception:
                 recent_deal = None
 
-            if recent_deal:
+            if _deal_matches_row(recent_deal, row):
                 if recent_deal.get("execution_price"):
                     exit_px = float(recent_deal["execution_price"])
                 if recent_deal.get("gross_profit") is not None:
                     pnl = float(recent_deal["gross_profit"])
+            else:
+                recent_deal = None
 
             if exit_px is None:
                 try:
@@ -511,10 +609,12 @@ def reconcile_ctrader_positions(
                     if callable(units_fn)
                     else float(getattr(broker, "CONTRACT_UNITS_PER_LOT", 100_000))
                 )
+                exit_px_f = float(exit_px)
                 direction_mult = 1 if str(row.direction or "BUY").upper() in ("BUY", "LONG") else -1
-                quote_pnl = (exit_px - float(row.entry_price)) * units * direction_mult
-                rate = broker.quote_to_usd_rate(row.symbol, exit_px)
-                pnl = round(quote_pnl * rate, 2) if rate else round(quote_pnl, 2)
+                quote_pnl = (exit_px_f - float(row.entry_price)) * units * direction_mult
+                rate_raw = broker.quote_to_usd_rate(row.symbol, exit_px_f)
+                rate = float(rate_raw) if rate_raw else None
+                pnl = round(float(quote_pnl) * rate, 2) if rate else round(float(quote_pnl), 2)
             except Exception:
                 pnl = None
 
@@ -544,12 +644,14 @@ def reconcile_ctrader_positions(
     return {"created": created, "updated": updated, "closed": closed}
 
 
-def upsert_ctrader_live_trades(db, live_positions: List[Dict[str, Any]]) -> int:
+def upsert_ctrader_live_trades(
+    db, live_positions: List[Dict[str, Any]], broker: Optional[Any] = None
+) -> int:
     """Create missing open Trade rows and reconcile closed cTrader positions.
 
     Maintains backwards compatibility by returning the count of newly created rows.
     """
-    res = reconcile_ctrader_positions(db, live_positions)
+    res = reconcile_ctrader_positions(db, live_positions, broker=broker)
     return res.get("created", 0)
 
 

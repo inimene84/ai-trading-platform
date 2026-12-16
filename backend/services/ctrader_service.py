@@ -2022,13 +2022,31 @@ class CTraderService(BrokerService):
             except Exception as exc:
                 logger.warning(f"Error in cTrader positions callback: {exc}")
 
+    @staticmethod
+    def _is_close_deal_info(deal_info: Optional[Dict[str, Any]]) -> bool:
+        if not deal_info:
+            return False
+        closed_vol = deal_info.get("closed_volume")
+        try:
+            if closed_vol is not None and float(closed_vol) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        if deal_info.get("gross_profit") is not None:
+            return True
+        if str(deal_info.get("close_type") or "").upper() == "SL_TP":
+            return True
+        return bool(deal_info.get("is_close") or deal_info.get("closePositionDetail"))
+
     def record_deal(self, deal_info: Dict[str, Any]) -> None:
         """Cache recent deal execution info for position reconciliation."""
         pid = str(deal_info.get("position_id") or "").strip()
         sym = str(deal_info.get("symbol") or "").strip().upper()
         if pid:
             self._recent_deals[pid] = deal_info
-        if sym:
+        # Only cache actual closing deals under the symbol key so an entry fill
+        # never overwrites a recent close deal.
+        if sym and self._is_close_deal_info(deal_info):
             self._recent_deals[sym] = deal_info
         # Limit cache size to prevent memory leak
         if len(self._recent_deals) > 200:
@@ -2041,13 +2059,16 @@ class CTraderService(BrokerService):
         position_id: Optional[str] = None,
         symbol: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Return cached deal execution details if available."""
-        if position_id and str(position_id) in self._recent_deals:
-            return self._recent_deals[str(position_id)]
+        """Return cached deal execution details if available.
+
+        When ``position_id`` is known, never fall back to the symbol key —
+        that deal belongs to a different position on the same instrument.
+        """
+        if position_id:
+            return self._recent_deals.get(str(position_id).strip())
         if symbol:
             sym = self._normalize_symbol(symbol)
-            if sym in self._recent_deals:
-                return self._recent_deals[sym]
+            return self._recent_deals.get(sym)
         return None
 
     def get_exit_price(
@@ -2058,7 +2079,8 @@ class CTraderService(BrokerService):
     ) -> Optional[float]:
         """Best-effort exit price for a just-closed position.
 
-        1. Checks recent deal execution price for this position_id / symbol.
+        1. Checks recent deal execution price for this position_id (or symbol
+           only when position_id is unknown).
         2. Falls back to the latest live mark / spot quote.
         """
         sym = self._normalize_symbol(symbol)
@@ -2066,9 +2088,10 @@ class CTraderService(BrokerService):
             deal = self.get_recent_deal(position_id=position_id)
             if deal and deal.get("execution_price"):
                 return float(deal["execution_price"])
-        deal = self.get_recent_deal(symbol=sym)
-        if deal and deal.get("execution_price"):
-            return float(deal["execution_price"])
+        else:
+            deal = self.get_recent_deal(symbol=sym)
+            if deal and deal.get("execution_price"):
+                return float(deal["execution_price"])
         mark = self.get_mark_price(sym, direction)
         if mark and mark > 0:
             return float(mark)

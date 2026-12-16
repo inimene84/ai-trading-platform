@@ -75,12 +75,17 @@ async def test_binance_sync_does_not_close_live_ctrader_rows():
 
 
 @pytest.mark.asyncio
-async def test_ctrader_sync_only_touches_ctrader_rows():
+async def test_ctrader_sync_only_touches_ctrader_rows(monkeypatch):
+    # Seeded EURUSD row has a fresh timestamp; test ghost-close outside fill grace.
+    monkeypatch.setenv("CTRADER_SYNC_CLOSE_GRACE_SEC", "0")
     db = _session()
     _seed(db)
     broker = MagicMock()
     broker.get_positions.return_value = [{"symbol": "GBPUSD", "quantity": 0.1}]
     broker.get_exit_price.return_value = 1.16179
+    # No cached close deal: exit comes from get_exit_price (a MagicMock deal would
+    # carry a foreign position_id and, correctly, be ignored by reconcile).
+    broker.get_recent_deal.return_value = None
 
     await BrokerPositionSyncService.sync_positions(
         db, broker, {}, {}, broker_name="ctrader"

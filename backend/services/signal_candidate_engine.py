@@ -43,7 +43,11 @@ from backend.services.funding_filter import (
     evaluate_funding_filter,
     fetch_funding_rate,
 )
-from backend.services.portfolio_risk_manager import evaluate_entry, positions_from_objects
+from backend.services.portfolio_risk_manager import (
+    evaluate_entry,
+    is_shadow_strategy,
+    positions_from_objects,
+)
 
 from backend.services.entry_blocklists import ctrader_metals_enabled, entry_block_reason
 logger = logging.getLogger(__name__)
@@ -1305,11 +1309,22 @@ class SignalCandidateEngine:
         atr = self.stop_atr(features)
 
         if direction == "BUY":
-            sl = round(features["recent_low"] - (0.5 * atr), 5)
+            sl = round(max(features["recent_low"] - (0.5 * atr), price - (2.0 * atr)), 5)
             tp = round(features["ema_slow"], 5)
+            sl_dist = price - sl
+            tp_dist = tp - price
         else:
-            sl = round(features["recent_high"] + (0.5 * atr), 5)
+            sl = round(min(features["recent_high"] + (0.5 * atr), price + (2.0 * atr)), 5)
             tp = round(features["ema_slow"], 5)
+            sl_dist = sl - price
+            tp_dist = price - tp
+
+        if sl_dist <= 0 or tp_dist <= 0 or (tp_dist / sl_dist) < 1.5:
+            logger.info(
+                f"[{symbol}] FADE veto: poor reward/risk geometry "
+                f"(tp_dist={tp_dist:.5f}, sl_dist={sl_dist:.5f})"
+            )
+            return None
 
         return {
             "strategy": "FADE_OVEREXTENSION",
@@ -1333,18 +1348,68 @@ class SignalCandidateEngine:
             atr = self.stop_atr(features)
             upper_bracket = round(features["recent_high"] + (0.4 * atr), 5)
             lower_bracket = round(features["recent_low"] - (0.4 * atr), 5)
+            h1_trend = features.get("h1_trend")
+            m5_trend = features.get("trend")
+            direction = (
+                "SELL"
+                if h1_trend == "BEARISH" or (m5_trend == "BEARISH" and h1_trend != "BULLISH")
+                else "BUY"
+            )
+            if direction == "BUY":
+                sl = round(price - (1.0 * atr), 5)
+                tp = round(price + (2.0 * atr), 5)
+            else:
+                sl = round(price + (1.0 * atr), 5)
+                tp = round(price - (2.0 * atr), 5)
 
             return {
                 "strategy": "STRADDLE_VOLATILITY_BRACKET",
-                "direction": "BUY",  # Primary breakout bias, with lower bracket hedge
-                "entry_price": upper_bracket,
-                "stop_loss": round(price - (0.8 * atr), 5),
-                "take_profit": round(upper_bracket + (2.0 * atr), 5),
+                "direction": direction,
+                "entry_price": price,
+                "stop_loss": sl,
+                "take_profit": tp,
                 "timing_mode": TimingMode.PRE_EVENT,
                 "confidence": 0.75,
                 "reason": f"Tight range compression. Volatility {features['volatility_pct']}%. Pre-event bracket around {lower_bracket} - {upper_bracket}.",
             }
         return None
+
+    def _record_shadow_signal(self, symbol: str, raw_signal: Dict[str, Any], now_ts: int) -> None:
+        """Persist a shadow-only candidate to TradingSignal so shadow_tracker scores it."""
+        strat = str(raw_signal.get("strategy") or "")
+        direction = str(raw_signal.get("direction") or "").upper()
+        key = (symbol.upper(), strat.upper(), direction)
+        cache = getattr(self, "_shadow_logged_until", None)
+        if cache is None:
+            cache = {}
+            self._shadow_logged_until = cache
+        if cache.get(key, 0) > now_ts:
+            return
+        cache[key] = now_ts + 900
+        try:
+            from backend.database.connection import SessionLocal
+            from backend.database.models import TradingSignal
+
+            db = SessionLocal()
+            try:
+                db.add(
+                    TradingSignal(
+                        symbol=symbol.upper(),
+                        strategy=strat,
+                        direction=direction,
+                        confidence=float(raw_signal.get("confidence") or 0.0),
+                        entry_price=raw_signal.get("entry_price"),
+                        stop_loss=raw_signal.get("stop_loss"),
+                        take_profit=raw_signal.get("take_profit"),
+                        status="rejected",
+                        reasoning=f"shadow_strategy ({strat}) | {raw_signal.get('reason') or ''}",
+                    )
+                )
+                db.commit()
+            finally:
+                db.close()
+        except Exception as err:
+            logger.debug(f"[{symbol}] shadow signal persist skipped: {err}")
 
     # ── Strategy 4: Slingshot (Rejection Reversal) ───────────────────────────
     def _evaluate_slingshot(self, symbol: str, features: Dict[str, Any], broker: str) -> Optional[Dict[str, Any]]:
@@ -1590,6 +1655,18 @@ class SignalCandidateEngine:
                     continue
                 await self._attach_stop_atr(sym, broker, features)
 
+                # BAR_CLOSE strategies (e.g. SLINGSHOT) must not evaluate the forming bar.
+                closed_features = None
+                if bars and len(bars) > self.MIN_FEATURE_BARS:
+                    closed_features = self._compute_features(bars[:-1])
+                    if closed_features is not None:
+                        if "stop_atr" in features:
+                            closed_features["stop_atr"] = features["stop_atr"]
+                        if "stop_timeframe" in features:
+                            closed_features["stop_timeframe"] = features["stop_timeframe"]
+                        if "h1_trend" in features:
+                            closed_features["h1_trend"] = features["h1_trend"]
+
                 # Evaluate strategies in order of priority
                 evaluators = [
                     self._evaluate_momentum,
@@ -1599,7 +1676,12 @@ class SignalCandidateEngine:
                 ]
 
                 for ev in evaluators:
-                    raw_signal = ev(sym, features, broker)
+                    if ev == self._evaluate_slingshot:
+                        if closed_features is None:
+                            continue
+                        raw_signal = ev(sym, closed_features, broker)
+                    else:
+                        raw_signal = ev(sym, features, broker)
                     if raw_signal:
                         strat_block = entry_block_reason(broker, sym, raw_signal.get("strategy"))
                         if strat_block:
@@ -1743,6 +1825,14 @@ class SignalCandidateEngine:
                             logger.info(f"[{sym}] scan skip: {refuse}")
                             continue
 
+                        if is_shadow_strategy(str(raw_signal.get("strategy") or "")):
+                            self._record_shadow_signal(sym, raw_signal, now_ts)
+                            logger.info(
+                                f"[{sym}] shadow-only candidate logged ({raw_signal.get('strategy')}); "
+                                "not queueing for live execution"
+                            )
+                            continue
+
                         self.candidates[candidate["id"]] = candidate
                         candidates_generated.append(candidate)
                         break  # 1 candidate per symbol per scan run
@@ -1786,6 +1876,10 @@ class SignalCandidateEngine:
                         ev.get("event"),
                         curr,
                     )
+                    continue
+                macro_block = entry_block_reason("ctrader", matched_sym, "MACRO_EVENT_POST_REACTION")
+                if macro_block:
+                    logger.info(f"[{matched_sym}] news scan skip: {macro_block}")
                     continue
                 # One live macro candidate per symbol: keying on the event name
                 # let 3 same-hour USD events arm 3 identical EURUSD candidates.
@@ -1849,6 +1943,8 @@ class SignalCandidateEngine:
                 size_data = self._calculate_size(matched_sym, entry, sl, "ctrader")
 
                 now_ts = int(time.time())
+                earliest_exec = now_ts + (self.timing_config["post_reaction_delay_min"] * 60)
+                latest_exec = earliest_exec + (self.timing_config["post_reaction_window_min"] * 60)
                 candidate = {
                     "id": f"sig-news-{uuid.uuid4().hex[:8]}",
                     "symbol": matched_sym,
@@ -1866,8 +1962,8 @@ class SignalCandidateEngine:
                     "side_inverted": bool(raw_macro.get("side_inverted")),
                     "features": features,
                     "sizing": size_data,
-                    "earliest_exec_at": now_ts + (self.timing_config["post_reaction_delay_min"] * 60),
-                    "latest_exec_at": now_ts + (self.timing_config["post_reaction_window_min"] * 60) + 300,
+                    "earliest_exec_at": earliest_exec,
+                    "latest_exec_at": latest_exec,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
                 refuse = self._refuse_new_candidate_reason(
@@ -1917,6 +2013,10 @@ class SignalCandidateEngine:
                 if cand["status"] == CandidateStatus.PENDING:
                     cand["status"] = CandidateStatus.READY
                 if cand["status"] == CandidateStatus.READY:
+                    if is_shadow_strategy(str(cand.get("strategy") or "")):
+                        cand["status"] = CandidateStatus.CANCELLED
+                        cand["cancel_reason"] = "shadow_strategy"
+                        continue
                     if float(cand.get("reject_cooldown_until") or 0) > current_ts:
                         continue
                     ready.append(cand)
@@ -2205,6 +2305,17 @@ class SignalCandidateEngine:
                 "skipped": True,
                 "candidate_id": candidate_id,
                 "error": block,
+            }
+        if is_shadow_strategy(str(cand.get("strategy") or "")):
+            cand["status"] = CandidateStatus.CANCELLED
+            cand["cancel_reason"] = "shadow_strategy"
+            msg = f"SHADOW_ONLY — strategy '{cand.get('strategy')}' is shadow-only"
+            logger.info(f"[{cand_sym}] execute refused: {msg}")
+            return {
+                "success": False,
+                "skipped": True,
+                "candidate_id": candidate_id,
+                "error": msg,
             }
         if not force and cand.get("broker") == "ctrader" and self._ctrader_venue_closed(cand_sym):
             return {

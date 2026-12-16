@@ -72,6 +72,8 @@ _SHADOW_STRATEGY_MARKERS = (
     "jesse_ml",
     "quantumml",
     "quantum_ml",
+    "slingshot_pullback_reentry",
+    "fade_overextension",
 )
 
 

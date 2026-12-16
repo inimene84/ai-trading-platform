@@ -89,10 +89,10 @@ class MeanReversionStrategy(BaseStrategy):
             if pct_b < 0.0:    # price outside lower band
                 confidence += 0.3
                 reasons.append(f"below LBand ({price:.5f}<{lower:.5f})")
-            if rsi < 30:       # extremely oversold
+            if rsi < (self.rsi_oversold - 5.0):  # deeply oversold (e.g. < 20)
                 confidence += 0.2
                 reasons.append(f"RSI={rsi:.1f} extreme")
-            elif rsi < self.rsi_oversold:
+            else:
                 confidence += 0.1
                 reasons.append(f"RSI={rsi:.1f} oversold")
             # Volume surge (capitulation candle)
@@ -108,10 +108,10 @@ class MeanReversionStrategy(BaseStrategy):
             if pct_b > 1.0:   # price outside upper band
                 confidence += 0.3
                 reasons.append(f"above UBand ({price:.5f}>{upper:.5f})")
-            if rsi > 70:
+            if rsi > (self.rsi_overbought + 5.0):  # deeply overbought (e.g. > 80)
                 confidence += 0.2
                 reasons.append(f"RSI={rsi:.1f} extreme")
-            elif rsi > self.rsi_overbought:
+            else:
                 confidence += 0.1
                 reasons.append(f"RSI={rsi:.1f} overbought")
             vols = self._volumes(bars)
@@ -120,12 +120,15 @@ class MeanReversionStrategy(BaseStrategy):
                 reasons.append("vol surge")
             signal = "SELL"
 
-        # ATR-based stops for proper risk:reward
-        atr = self._atr(bars)
+        # ATR-based stops for proper risk:reward (None when NEUTRAL)
+        stop_loss = None
+        take_profit = None
         if signal == "BUY":
+            atr = self._atr(bars)
             stop_loss   = price - atr * 2.0
             take_profit = price + atr * 4.0  # 2:1 RR minimum
-        else:
+        elif signal == "SELL":
+            atr = self._atr(bars)
             stop_loss   = price + atr * 2.0
             take_profit = price - atr * 4.0
 

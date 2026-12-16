@@ -31,7 +31,7 @@ from typing import Any, Callable, Optional
 
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=True)
+load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=False)
 logger = logging.getLogger(__name__)
 
 
