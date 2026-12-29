@@ -280,12 +280,20 @@ class RiskConfig(BaseSettings):
         validation_alias=AliasChoices("partial_tp_enabled", "PARTIAL_TP_ENABLED"),
     )
     partial_tp_atr_mult: float = PydanticField(
-        default=1.0,  # close partial at 1× ATR profit
+        default=1.4,  # close partial at 1.4× ATR (~0.80R vs 1.75× ATR initial stop)
         validation_alias=AliasChoices("partial_tp_atr_mult", "PARTIAL_TP_ATR_MULT"),
     )
     partial_tp_close_pct: float = PydanticField(
         default=0.50,  # close 50% of position
         validation_alias=AliasChoices("partial_tp_close_pct", "PARTIAL_TP_CLOSE_PCT"),
+    )
+    # Opposing raw-signal flatten (CLOSE_LONG / CLOSE_SHORT). Disabled by default
+    # after 30d Binance paper went 1W/13L (-$12.04) bypassing Kronos/AI/min-hold.
+    opposing_flatten_enabled: bool = PydanticField(
+        default=False,
+        validation_alias=AliasChoices(
+            "opposing_flatten_enabled", "OPPOSING_FLATTEN_ENABLED"
+        ),
     )
     # ── Symbol-quality gate (liquidity filter + blacklist) ──
     # Reject any symbol whose 24h quote volume (USDT) is below this floor.

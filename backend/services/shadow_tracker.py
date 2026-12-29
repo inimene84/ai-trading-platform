@@ -56,6 +56,57 @@ def is_crypto_symbol(symbol: str) -> bool:
     return (symbol or "").upper().endswith(("USDT", "USDC", "BUSD"))
 
 
+_CTRADER_CRYPTO_TO_BINANCE: Dict[str, str] = {
+    "BTCUSD": "BTCUSDT",
+    "ETHUSD": "ETHUSDT",
+    "SOLUSD": "SOLUSDT",
+    "XRPUSD": "XRPUSDT",
+    "ADAUSD": "ADAUSDT",
+    "BNBUSD": "BNBUSDT",
+    "DOGUSD": "DOGEUSDT",
+    "DOGEUSD": "DOGEUSDT",
+    "DOTUSD": "DOTUSDT",
+    "AVXUSD": "AVAXUSDT",
+    "AVAXUSD": "AVAXUSDT",
+    "LNKUSD": "LINKUSDT",
+    "LINKUSD": "LINKUSDT",
+}
+
+
+def canonical_shadow_symbol(symbol: str) -> str:
+    """Collapse BTCUSD / BTCUSDT / BTCUSDC (and ETH/SOL...) to one instrument key."""
+    sym = (symbol or "").strip().upper()
+    for quote in ("USDT", "USDC", "BUSD"):
+        if sym.endswith(quote) and len(sym) > len(quote):
+            base = sym[: -len(quote)]
+            if base == "DOGE":
+                return "DOGUSD"
+            if base == "AVAX":
+                return "AVXUSD"
+            if base == "LINK":
+                return "LNKUSD"
+            return f"{base}USD"
+    if sym == "DOGEUSD":
+        return "DOGUSD"
+    if sym == "AVAXUSD":
+        return "AVXUSD"
+    if sym == "LINKUSD":
+        return "LNKUSD"
+    return sym
+
+
+def binance_klines_symbol_for_shadow(symbol: str) -> Optional[str]:
+    """Return a real Binance 1h klines symbol for crypto signals when offline."""
+    sym = (symbol or "").strip().upper()
+    if is_crypto_symbol(sym):
+        return sym
+    return _CTRADER_CRYPTO_TO_BINANCE.get(sym)
+
+
+MAX_SHADOW_ENTRY_DRIFT = 0.15
+SHADOW_DEDUP_WINDOW_SEC = 3600
+
+
 # Needles match reasons actually written by decision_engine / trading_loop /
 # kronos_gate on THIS branch (see _record_eval and signal_reason concatenations).
 # Order matters: more specific strings first so e.g. "below threshold ... in
@@ -212,6 +263,7 @@ async def run_shadow_update(
     bars_fetcher: Callable[[str], Any],
     lookback_hours: int = SIGNAL_LOOKBACK_HOURS,
     horizon: int = HORIZON_BARS,
+    dedupe_window_sec: int = SHADOW_DEDUP_WINDOW_SEC,
 ) -> Dict[str, int]:
     """Score all unscored blocked signals within the lookback window.
 
@@ -222,12 +274,12 @@ async def run_shadow_update(
     from backend.database.connection import SessionLocal
     from backend.database.models import TradingSignal, ShadowOutcome
 
-    stats = {"candidates": 0, "scored": 0, "unresolved": 0, "errors": 0}
+    stats = {"candidates": 0, "scored": 0, "unresolved": 0, "errors": 0, "deduped": 0}
     cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
 
     db = SessionLocal()
     try:
-        rows = (
+        all_rows = (
             db.query(TradingSignal)
             .filter(
                 TradingSignal.timestamp >= cutoff,
@@ -240,7 +292,19 @@ async def run_shadow_update(
         already = {
             sid for (sid,) in db.query(ShadowOutcome.signal_id).all()
         }
-        rows = [r for r in rows if r.id not in already]
+        # Seed shadow_strategy dedup state from already-scored rows in the window
+        last_seen_epoch: Dict[tuple[str, str, str], float] = {}
+        if dedupe_window_sec > 0:
+            for r in all_rows:
+                if r.id in already and classify_gate(r.reasoning, r.status) == "shadow_strategy":
+                    rts = r.timestamp if r.timestamp.tzinfo else r.timestamp.replace(tzinfo=timezone.utc)
+                    dkey = (
+                        canonical_shadow_symbol(r.symbol),
+                        str(r.strategy or "").upper(),
+                        str(r.direction or "").upper(),
+                    )
+                    last_seen_epoch[dkey] = max(last_seen_epoch.get(dkey, 0.0), rts.timestamp())
+        rows = [r for r in all_rows if r.id not in already]
         stats["candidates"] = len(rows)
     finally:
         db.close()
@@ -248,18 +312,35 @@ async def run_shadow_update(
     bars_cache: Dict[str, List[Dict[str, Any]]] = {}
     for sig in rows:
         try:
-            sym = sig.symbol
-            if sym not in bars_cache:
-                bars_cache[sym] = await bars_fetcher(sym) or []
-            bars = bars_cache[sym]
-            if len(bars) < 5:
-                stats["errors"] += 1
-                continue
-
+            gate_name = classify_gate(sig.reasoning, sig.status)
             sig_ts = sig.timestamp
             if sig_ts.tzinfo is None:
                 sig_ts = sig_ts.replace(tzinfo=timezone.utc)
             sig_epoch = sig_ts.timestamp()
+
+            if dedupe_window_sec > 0 and gate_name == "shadow_strategy":
+                dkey = (
+                    canonical_shadow_symbol(sig.symbol),
+                    str(sig.strategy or "").upper(),
+                    str(sig.direction or "").upper(),
+                )
+                prev_ep = last_seen_epoch.get(dkey)
+                if prev_ep is not None and (sig_epoch - prev_ep) < dedupe_window_sec:
+                    stats["deduped"] += 1
+                    continue
+                last_seen_epoch[dkey] = sig_epoch
+
+            sym = sig.symbol
+            if sym not in bars_cache:
+                raw_bars = await bars_fetcher(sym) or []
+                bars_cache[sym] = [
+                    b for b in raw_bars
+                    if isinstance(b, dict) and not b.get("synthetic")
+                ]
+            bars = bars_cache[sym]
+            if len(bars) < 5:
+                stats["errors"] += 1
+                continue
 
             idx = next(
                 (i for i, b in enumerate(bars) if (bar_ts(b) or 0) >= sig_epoch),
@@ -271,7 +352,17 @@ async def run_shadow_update(
 
             bars_before = bars[: idx + 1]
             bars_after = bars[idx + 1:]
-            entry = float(sig.entry_price or bars[idx]["close"])
+            bar_close = float(bars[idx]["close"])
+            if sig.entry_price and float(sig.entry_price) > 0 and bar_close > 0:
+                sig_entry = float(sig.entry_price)
+                if abs(bar_close - sig_entry) / sig_entry > MAX_SHADOW_ENTRY_DRIFT:
+                    logger.warning(
+                        "shadow skip %s #%s: bar close %s deviates >15%% from signal entry %s",
+                        sym, sig.id, bar_close, sig_entry,
+                    )
+                    stats["errors"] += 1
+                    continue
+            entry = float(sig.entry_price or bar_close)
             if sig.stop_loss and sig.take_profit:
                 sl, tp = float(sig.stop_loss), float(sig.take_profit)
             else:
@@ -300,7 +391,7 @@ async def run_shadow_update(
                     signal_id=sig.id,
                     symbol=sym,
                     direction=sig.direction,
-                    gate=classify_gate(sig.reasoning, sig.status),
+                    gate=gate_name,
                     signal_time=sig_ts,
                     confidence=float(sig.confidence or 0.0),
                     entry_price=entry,
@@ -373,3 +464,48 @@ def shadow_report(days: int = 30) -> List[Dict[str, Any]]:
             "verdict": verdict,
         })
     return sorted(report, key=lambda r: r["avg_shadow_r"], reverse=True)
+
+
+def shadow_report_by_strategy(days: int = 30) -> List[Dict[str, Any]]:
+    """Per-(strategy, direction) aggregate for shadow_strategy outcomes."""
+    from sqlalchemy import func, cast, Integer
+    from backend.database.connection import SessionLocal
+    from backend.database.models import ShadowOutcome, TradingSignal
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(
+                TradingSignal.strategy,
+                ShadowOutcome.direction,
+                func.count(ShadowOutcome.id),
+                func.avg(ShadowOutcome.pnl_r),
+                func.avg(ShadowOutcome.pnl_pct),
+                func.avg(ShadowOutcome.mfe_r),
+                func.sum(cast(ShadowOutcome.pnl_r > 0, Integer)),
+            )
+            .join(TradingSignal, TradingSignal.id == ShadowOutcome.signal_id)
+            .filter(
+                ShadowOutcome.signal_time >= cutoff,
+                ShadowOutcome.gate == "shadow_strategy",
+            )
+            .group_by(TradingSignal.strategy, ShadowOutcome.direction)
+            .all()
+        )
+    finally:
+        db.close()
+
+    out = []
+    for strat, direction, n, avg_r, avg_pct, avg_mfe, wins in rows:
+        win_rate = (wins or 0) / n if n else 0.0
+        out.append({
+            "strategy": strat or "unknown",
+            "direction": direction or "",
+            "n": n,
+            "win_rate": round(win_rate, 3),
+            "avg_shadow_r": round(float(avg_r or 0.0), 3),
+            "avg_shadow_pnl_pct": round(float(avg_pct or 0.0), 3),
+            "avg_mfe_r": round(float(avg_mfe or 0.0), 3),
+        })
+    return sorted(out, key=lambda r: r["avg_shadow_r"], reverse=True)

@@ -56,11 +56,15 @@ async def _scan(engine, feats, universe=("EURUSD",)):
 
 
 @pytest.mark.asyncio
-async def test_A_straddle_creates_live_candidate(env):
+async def test_A_straddle_goes_to_shadow_log_not_queue(env):
     eng = SignalCandidateEngine()
     out = await _scan(eng, _features())
-    print("\n[A] STRADDLE ->", [(c["strategy"], c["direction"], c["entry_price"], c["stop_loss"], c["take_profit"]) for c in out])
-    assert [c["strategy"] for c in out] == ["STRADDLE_VOLATILITY_BRACKET"]
+    with env() as db:
+        rows = db.query(TradingSignal).all()
+        print("\n[A] STRADDLE queue:", out, "| shadow rows:", [(r.strategy, r.direction, r.status) for r in rows])
+        assert out == []
+        assert rows and rows[0].strategy == "STRADDLE_VOLATILITY_BRACKET"
+        assert classify_gate(rows[0].reasoning, rows[0].status) == "shadow_strategy"
 
 
 @pytest.mark.asyncio
@@ -89,7 +93,8 @@ async def test_C_slingshot_goes_to_shadow_log(env):
 @pytest.mark.asyncio
 async def test_D_paper_execution_blocks_second_entry_and_is_not_ghost_closed(env):
     eng = SignalCandidateEngine()
-    out = await _scan(eng, _features())
+    with patch("backend.services.signal_candidate_engine.is_shadow_strategy", return_value=False):
+        out = await _scan(eng, _features())
     cand = out[0]
     now = int(time.time())
     cand["status"] = CandidateStatus.READY
@@ -101,6 +106,8 @@ async def test_D_paper_execution_blocks_second_entry_and_is_not_ghost_closed(env
          patch("backend.services.signal_candidate_engine.ctrader_service.get_positions", return_value=[]), \
          patch("backend.services.signal_candidate_engine.ctrader_service.get_spread_pips", return_value=0.5), \
          patch("backend.services.signal_candidate_engine.ctrader_service.place_order", return_value=sim) as po, \
+         patch("backend.services.signal_candidate_engine.is_shadow_strategy", return_value=False), \
+         patch("backend.services.portfolio_risk_manager.is_shadow_strategy", return_value=False), \
          patch.object(eng, "_ctrader_venue_closed", return_value=False), \
          patch.object(eng, "_ctrader_entry_cutoff", return_value=False), \
          patch.object(eng, "_portfolio_risk_breach", return_value=None), \

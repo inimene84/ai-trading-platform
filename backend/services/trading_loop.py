@@ -57,6 +57,7 @@ from backend.services.trading_loop_helpers import (
     trades_for_direction_cap,
     is_ctrader_trade,
     is_ctrader_symbol,
+    get_recorded_partial_pnl,
 )
 from backend.services.position_caps import (
     binance_book_at_cap,
@@ -384,7 +385,10 @@ class TradingLoopService:
         else:
             try:
                 open_pos = positions_from_objects(
-                    db.query(Trade).filter(Trade.status.in_(["open", "filled"])).all()
+                    [
+                        t for t in db.query(Trade).filter(Trade.status.in_(["open", "filled"])).all()
+                        if not is_ctrader_trade(t)
+                    ]
                 )
             except Exception:
                 return True, None, "could not read open positions (fail-closed)"
@@ -1317,11 +1321,10 @@ class TradingLoopService:
             db_open = SessionLocal()
             try:
                 open_syms = [
-                    s for (s,) in db_open.query(Trade.symbol)
+                    t.symbol for t in db_open.query(Trade)
                     .filter(Trade.status.in_(["open", "filled"]))
-                    .distinct()
                     .all()
-                    if s
+                    if t.symbol and not is_ctrader_trade(t)
                 ]
             finally:
                 db_open.close()
@@ -1491,12 +1494,18 @@ class TradingLoopService:
 
             # 1. Fetch existing position (DB + live exchange — hedge mode can drift)
             # USDT/USDC perps are one book: BTCUSDC must see a live BTCUSDT long.
+            # Never match cTrader-owned rows (e.g. demo BTCUSDT/BTCUSD) — otherwise
+            # the Binance paper loop flattens a live cTrader row in SQL while the
+            # real IC Markets position stays open (2026-12-20 row 12207 -> 12208).
             alias_syms = perp_alias_set(symbol)
             existing = first_matching_open(
-                db.query(Trade).filter(
-                    Trade.symbol.in_(alias_syms),
-                    Trade.status.in_(["open", "filled"]),
-                ).all(),
+                [
+                    t for t in db.query(Trade).filter(
+                        Trade.symbol.in_(alias_syms),
+                        Trade.status.in_(["open", "filled"]),
+                    ).all()
+                    if not is_ctrader_trade(t)
+                ],
                 symbol,
             )
 
@@ -1781,7 +1790,16 @@ class TradingLoopService:
                             db.refresh(existing)
                         except Exception:
                             pass
-                        if getattr(existing, "status", "") not in ("open", "filled"):
+                        if is_ctrader_trade(existing):
+                            logger.error(
+                                f"  [ {symbol} ] refusing cross-venue flatten of cTrader row "
+                                f"{getattr(existing, 'id', '?')} ({existing.symbol})"
+                            )
+                            signal_status = "rejected"
+                            signal_reason = "refused cross-venue flatten of cTrader row"
+                            decision = None
+                            flatten_now = False
+                        elif getattr(existing, "status", "") not in ("open", "filled"):
                             logger.info(
                                 f"  [ {symbol} ] flatten skipped: {existing.symbol} already {existing.status}"
                             )
@@ -1884,17 +1902,25 @@ class TradingLoopService:
                     signal_reason = f"{signal_reason} | filled {order_result.order_id}"
                     logger.info(f"  [ {symbol} ] SUCCESS: {order_result.order_id} filled @ {filled_px}")
 
-                    if is_flatten_action(decision.action) and existing:
+                    if is_flatten_action(decision.action) and existing and not is_ctrader_trade(existing):
                         existing.exit_price = filled_px
+                        close_pnl = None
                         if getattr(order_result, "realized_pnl", None) is not None:
-                            existing.pnl = float(order_result.realized_pnl) - float(
+                            close_pnl = float(order_result.realized_pnl) - float(
                                 getattr(order_result, "commission", 0) or 0
                             )
                         elif existing.entry_price:
                             if existing.direction == "BUY":
-                                existing.pnl = (filled_px - existing.entry_price) * existing.quantity
+                                close_pnl = (filled_px - existing.entry_price) * existing.quantity
                             else:
-                                existing.pnl = (existing.entry_price - filled_px) * existing.quantity
+                                close_pnl = (existing.entry_price - filled_px) * existing.quantity
+                        if close_pnl is not None:
+                            prior_partial = get_recorded_partial_pnl(existing)
+                            existing.pnl = close_pnl + prior_partial
+                            if prior_partial != 0.0:
+                                existing.notes = (existing.notes or "") + (
+                                    f" | incl partial_pnl=${prior_partial:+.4f}"
+                                )
                         existing.status = "closed"
                         existing.closed_at = datetime.now(timezone.utc)
                         existing.notes = (existing.notes or "") + (
@@ -2218,10 +2244,16 @@ class TradingLoopService:
                         else:
                             gross = (trade.entry_price - trade.exit_price) * trade.quantity
                         pnl = gross - res.commission
-                    trade.pnl = pnl
+                    prior_partial = get_recorded_partial_pnl(trade)
+                    trade.pnl = pnl + prior_partial
                     trade.status = "closed"
                     trade.closed_at = datetime.now(timezone.utc)
-                    trade.notes = (trade.notes or "") + f" | Closed via SL/TP ({res.mode})"
+                    extra_note = (
+                        f" | incl partial_pnl=${prior_partial:+.4f}"
+                        if prior_partial != 0.0
+                        else ""
+                    )
+                    trade.notes = (trade.notes or "") + f" | Closed via SL/TP ({res.mode}){extra_note}"
                     if "SL hit" in (trade.notes or "") or (pnl is not None and pnl < 0):
                         try:
                             from backend.services.signal_candidate_engine import signal_candidate_engine
@@ -2276,11 +2308,11 @@ class TradingLoopService:
             db = SessionLocal()
             try:
                 open_symbols = {
-                    s.upper()
-                    for (s,) in db.query(Trade.symbol)
+                    t.symbol.upper()
+                    for t in db.query(Trade)
                     .filter(Trade.status.in_(["open", "filled"]))
-                    .distinct()
                     .all()
+                    if t.symbol and not is_ctrader_trade(t)
                 }
             finally:
                 db.close()
@@ -2424,8 +2456,11 @@ class TradingLoopService:
                     .all()
                 )
                 open_symbols = {
-                    s.upper() for (s,) in db.query(Trade.symbol)
-                    .filter(Trade.status.in_(["open", "filled"])).distinct().all()
+                    t.symbol.upper()
+                    for t in db.query(Trade)
+                    .filter(Trade.status.in_(["open", "filled"]))
+                    .all()
+                    if t.symbol and not is_ctrader_trade(t)
                 }
             finally:
                 db.close()

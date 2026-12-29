@@ -388,6 +388,14 @@ class DecisionEngine:
         BTCUSDT / BTCUSDC are resolved by the loop before this is called.
         Does not open a reverse slot here — next cycle can enter if caps allow.
         """
+        if not getattr(self.config, "opposing_flatten_enabled", False):
+            self._record_eval(
+                symbol,
+                "HOLD",
+                0.0,
+                "existing position; opposing flatten disabled (SL/TP/trail active)",
+            )
+            return None
         existing_side = normalize_side(self._position_field(existing_position, "direction"))
         live_symbol = str(self._position_field(existing_position, "symbol") or symbol or "").upper()
         try:

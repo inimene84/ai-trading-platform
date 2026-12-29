@@ -228,14 +228,22 @@ async def get_economic_calendar():
         for d in raw_data:
             # Map Forex Factory structure to our app structure
             # Example: {"title": "OPEC-JMMC Meetings", "country": "All", "date": "2026-06-07T05:15:00-04:00", "impact": "Medium", "forecast": "", "previous": ""}
+            event_ts = None
             try:
                 dt = datetime.fromisoformat(d.get("date", "").replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                event_ts = int(dt.timestamp())
                 time_str = dt.strftime("%b %d %H:%M")
             except Exception:
                 time_str = d.get("date", "")
             
             events.append({
                 "time": time_str,
+                "event_ts": event_ts,
+                "is_mock": False,
                 "currency": d.get("country", "USD"),
                 "event": d.get("title", ""),
                 "impact": d.get("impact", "low").lower(),
@@ -243,17 +251,18 @@ async def get_economic_calendar():
                 "previous": d.get("previous", ""),
             })
         
-        response = {"events": events}
+        response = {"events": events, "is_mock": False}
         _set_cache("economic_calendar", response)
         return response
 
     except Exception as e:
         logger.warning(f"Failed to fetch economic calendar, using mock fallback: {e}")
-        # Realistic mock data fallback
+        # Realistic mock data fallback (UI display only; trading skips is_mock=True)
         today = date.today()
         events = [
             {
                 "time": f"{today.strftime('%b %d')} 08:30",
+                "is_mock": True,
                 "currency": "USD",
                 "event": "Non-Farm Payrolls",
                 "impact": "high",
@@ -262,6 +271,7 @@ async def get_economic_calendar():
             },
             {
                 "time": f"{today.strftime('%b %d')} 14:00",
+                "is_mock": True,
                 "currency": "USD",
                 "event": "FOMC Meeting Minutes",
                 "impact": "high",
@@ -270,6 +280,7 @@ async def get_economic_calendar():
             },
             {
                 "time": f"{(today + timedelta(days=1)).strftime('%b %d')} 08:30",
+                "is_mock": True,
                 "currency": "USD",
                 "event": "CPI (YoY)",
                 "impact": "high",
@@ -278,6 +289,7 @@ async def get_economic_calendar():
             },
             {
                 "time": f"{(today + timedelta(days=2)).strftime('%b %d')} 08:30",
+                "is_mock": True,
                 "currency": "USD",
                 "event": "GDP (QoQ)",
                 "impact": "high",
@@ -286,6 +298,7 @@ async def get_economic_calendar():
             },
             {
                 "time": f"{(today + timedelta(days=4)).strftime('%b %d')} 05:30",
+                "is_mock": True,
                 "currency": "GBP",
                 "event": "BoE Interest Rate Decision",
                 "impact": "high",
@@ -293,7 +306,7 @@ async def get_economic_calendar():
                 "previous": "4.75%",
             },
         ]
-        response = {"events": events}
+        response = {"events": events, "is_mock": True}
         _set_cache("economic_calendar", response)
         return response
 

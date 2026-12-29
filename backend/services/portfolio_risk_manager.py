@@ -74,6 +74,7 @@ _SHADOW_STRATEGY_MARKERS = (
     "quantum_ml",
     "slingshot_pullback_reentry",
     "fade_overextension",
+    "straddle_volatility_bracket",
 )
 
 

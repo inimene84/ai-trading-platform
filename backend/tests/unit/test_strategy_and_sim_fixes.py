@@ -151,11 +151,12 @@ def test_fade_geometry_vetoes_poor_rr_and_caps_sl():
 def test_fade_and_slingshot_demoted_to_shadow_and_classified():
     assert is_shadow_strategy("SLINGSHOT_PULLBACK_REENTRY") is True
     assert is_shadow_strategy("FADE_OVEREXTENSION") is True
+    assert is_shadow_strategy("STRADDLE_VOLATILITY_BRACKET") is True
     assert classify_gate("shadow_strategy (FADE_OVEREXTENSION) | Extreme RSI", "rejected") == "shadow_strategy"
 
 
 @pytest.mark.asyncio
-async def test_shadow_fade_does_not_block_live_straddle_or_execute_when_forced(monkeypatch):
+async def test_shadow_fade_does_not_block_live_strategy_or_execute_when_forced(monkeypatch):
     monkeypatch.setenv("CTRADER_INVERT_SIDE", "false")
     engine = SignalCandidateEngine()
     bars = [{"close": 1.10 + i * 0.0002, "high": 1.102, "low": 1.098, "volume": 100} for i in range(25)]
@@ -169,21 +170,21 @@ async def test_shadow_fade_does_not_block_live_straddle_or_execute_when_forced(m
         "confidence": 0.78,
         "reason": "fade test",
     }
-    straddle_sig = {
-        "strategy": "STRADDLE_VOLATILITY_BRACKET",
+    macro_sig = {
+        "strategy": "MACRO_EVENT_POST_REACTION",
         "direction": "BUY",
         "entry_price": 1.1000,
         "stop_loss": 1.0980,
         "take_profit": 1.1040,
-        "timing_mode": "PRE_EVENT",
+        "timing_mode": "POST_REACTION",
         "confidence": 0.75,
-        "reason": "straddle test",
+        "reason": "macro test",
     }
     with patch("backend.services.signal_candidate_engine.ctrader_service.get_trendbars", return_value=bars), \
          patch.object(engine, "_attach_stop_atr", new_callable=AsyncMock), \
          patch.object(engine, "_evaluate_momentum", return_value=None), \
          patch.object(engine, "_evaluate_fade", return_value=dict(fade_sig)), \
-         patch.object(engine, "_evaluate_straddle", return_value=dict(straddle_sig)), \
+         patch.object(engine, "_evaluate_straddle", return_value=dict(macro_sig)), \
          patch.object(engine, "_evaluate_slingshot", return_value=None), \
          patch.object(engine, "_fx_gate_mode", return_value="off"), \
          patch.object(engine, "_has_open_position", return_value=False), \
@@ -194,7 +195,7 @@ async def test_shadow_fade_does_not_block_live_straddle_or_execute_when_forced(m
 
     shadow_spy.assert_called_once()
     assert len(generated) == 1
-    assert generated[0]["strategy"] == "STRADDLE_VOLATILITY_BRACKET"
+    assert generated[0]["strategy"] == "MACRO_EVENT_POST_REACTION"
 
     # Even if a shadow candidate is injected directly and forced, execute refuses and cancels it
     engine.candidates["sh-1"] = {

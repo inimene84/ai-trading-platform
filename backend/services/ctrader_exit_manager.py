@@ -27,9 +27,9 @@ from backend.services.ctrader_weekend_protect import apply_swap_holds, apply_wee
 logger = logging.getLogger(__name__)
 
 ENABLED = os.getenv("CTRADER_EXIT_MANAGER_ENABLED", "true").strip().lower() == "true"
-BE_TRIGGER_R = float(os.getenv("CTRADER_BE_TRIGGER_R", "1.0"))
-BE_LOCK_R = float(os.getenv("CTRADER_BE_LOCK_R", "0.1"))
-TRAIL_START_R = float(os.getenv("CTRADER_TRAIL_START_R", "1.5"))
+BE_TRIGGER_R = float(os.getenv("CTRADER_BE_TRIGGER_R", "1.2"))
+BE_LOCK_R = float(os.getenv("CTRADER_BE_LOCK_R", "0.15"))
+TRAIL_START_R = float(os.getenv("CTRADER_TRAIL_START_R", "1.6"))
 TRAIL_DIST_R = float(os.getenv("CTRADER_TRAIL_DIST_R", "0.75"))
 
 

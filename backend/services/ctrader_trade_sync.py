@@ -587,8 +587,37 @@ def reconcile_ctrader_positions(
             if _deal_matches_row(recent_deal, row):
                 if recent_deal.get("execution_price"):
                     exit_px = float(recent_deal["execution_price"])
-                if recent_deal.get("gross_profit") is not None:
-                    pnl = float(recent_deal["gross_profit"])
+                if recent_deal.get("net_profit") is not None:
+                    pnl = round(float(recent_deal["net_profit"]), 2)
+                elif recent_deal.get("gross_profit") is not None:
+                    gross = float(recent_deal["gross_profit"])
+                    swap = float(recent_deal["swap"]) if recent_deal.get("swap") is not None else 0.0
+                    commission = (
+                        float(recent_deal["commission"])
+                        if recent_deal.get("commission") is not None
+                        else 0.0
+                    )
+                    conv_fee = (
+                        float(recent_deal["pnl_conversion_fee"])
+                        if recent_deal.get("pnl_conversion_fee") is not None
+                        else 0.0
+                    )
+                    pnl = round(gross + swap + commission + conv_fee, 2)
+                if any(
+                    recent_deal.get(k) is not None
+                    for k in ("gross_profit", "swap", "commission", "pnl_conversion_fee", "net_profit")
+                ):
+                    try:
+                        existing_meta = getattr(row, "broker_metadata", None)
+                        meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+                        meta["close_deal"] = {
+                            k: float(recent_deal[k])
+                            for k in ("gross_profit", "swap", "commission", "pnl_conversion_fee", "net_profit")
+                            if recent_deal.get(k) is not None
+                        }
+                        row.broker_metadata = meta
+                    except AttributeError:
+                        pass
             else:
                 recent_deal = None
 

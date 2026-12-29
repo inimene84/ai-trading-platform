@@ -29,15 +29,23 @@ def _is_crypto(symbol: str) -> bool:
 
 
 async def make_bars_fetcher():
-    """Bars fetcher routed per asset class (Binance klines / cTrader trendbars)."""
+    """Bars fetcher routed per asset class (Binance klines / live cTrader trendbars)."""
     from backend.services.binance_market_data import binance_market_data
     from backend.services.ctrader_service import ctrader_service
+    from backend.services.shadow_tracker import binance_klines_symbol_for_shadow
 
     async def fetch(symbol: str):
         if _is_crypto(symbol):
             return await binance_market_data.get_klines(symbol, interval="1h", limit=1500)
-        # cTrader trendbars are synchronous in this codebase
-        return ctrader_service.get_trendbars(symbol, "H1", count=500)
+        # Standalone CLI runs do not start the Spotware reactor; use real Binance
+        # 1h klines for crypto CFDs (BTCUSD/ETHUSD) instead of synthetic bars.
+        if not ctrader_service.is_connected:
+            bn_sym = binance_klines_symbol_for_shadow(symbol)
+            if bn_sym:
+                return await binance_market_data.get_klines(bn_sym, interval="1h", limit=1500)
+            return []
+        bars = ctrader_service.get_trendbars(symbol, "H1", count=500) or []
+        return [b for b in bars if isinstance(b, dict) and not b.get("synthetic")]
 
     return fetch
 
@@ -74,6 +82,15 @@ async def main() -> int:
         )
     print("\nReading: avgR > +0.05 → gate is COSTING (blocked winners); "
           "avgR < -0.05 → gate is SAVING (blocked losers).")
+    strat_rows = shadow_tracker.shadow_report_by_strategy(days=args.days)
+    if strat_rows:
+        print(f"\n=== SHADOW STRATEGIES BY DIRECTION (last {args.days}d) ===")
+        print(f"{'strategy':<32} {'dir':<5} {'n':>5} {'win%':>7} {'avgR':>8} {'mfeR':>7}")
+        for r in strat_rows:
+            print(
+                f"{r['strategy']:<32} {r['direction']:<5} {r['n']:>5} "
+                f"{r['win_rate'] * 100:>6.1f}% {r['avg_shadow_r']:>+8.3f} {r['avg_mfe_r']:>+7.2f}"
+            )
     return 0
 
 

@@ -79,6 +79,7 @@ def test_stop_on_correct_side_rejects_avax_style_short():
 
 @pytest.mark.asyncio
 async def test_opposing_usdc_sell_flattens_usdt_long(risk_config):
+    risk_config.opposing_flatten_enabled = True
     engine = DecisionEngine(risk_config)
     engine.enable_kronos = False
     engine.enable_jesse_ml = False
@@ -119,6 +120,7 @@ async def test_opposing_usdc_sell_flattens_usdt_long(risk_config):
 
 @pytest.mark.asyncio
 async def test_same_direction_does_not_flatten(risk_config):
+    risk_config.opposing_flatten_enabled = True
     engine = DecisionEngine(risk_config)
     engine.enable_kronos = False
     engine.config.enable_personas = False

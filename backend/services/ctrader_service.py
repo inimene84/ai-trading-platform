@@ -56,6 +56,49 @@ def _log_symbol(symbol: Any) -> str:
     return sanitize_log_text(str(symbol or "")).replace("\r", "").replace("\n", "")[:32]
 
 
+def parse_close_position_financials(deal: Any, close_detail: Any) -> Dict[str, Optional[float]]:
+    """Extract scaled Spotware close-position P&L fields and net_profit."""
+    out: Dict[str, Optional[float]] = {
+        "gross_profit": None,
+        "swap": None,
+        "commission": None,
+        "pnl_conversion_fee": None,
+        "net_profit": None,
+    }
+    if not close_detail:
+        return out
+    money_digits = getattr(close_detail, "moneyDigits", None)
+    if not isinstance(money_digits, int) or isinstance(money_digits, bool) or money_digits <= 0:
+        deal_md = getattr(deal, "moneyDigits", None) if deal is not None else None
+        money_digits = (
+            deal_md
+            if isinstance(deal_md, int) and not isinstance(deal_md, bool) and deal_md > 0
+            else 2
+        )
+    scale = float(10 ** money_digits)
+    raw_gp = getattr(close_detail, "grossProfit", None)
+    if raw_gp is not None:
+        out["gross_profit"] = float(raw_gp) / scale
+    raw_swap = getattr(close_detail, "swap", None)
+    if raw_swap is not None:
+        out["swap"] = float(raw_swap) / scale
+    raw_comm = getattr(close_detail, "commission", None)
+    if raw_comm is not None:
+        out["commission"] = float(raw_comm) / scale
+    raw_conv = getattr(close_detail, "pnlConversionFee", None)
+    if raw_conv is not None:
+        out["pnl_conversion_fee"] = float(raw_conv) / scale
+    if out["gross_profit"] is not None:
+        out["net_profit"] = round(
+            out["gross_profit"]
+            + (out["swap"] or 0.0)
+            + (out["commission"] or 0.0)
+            + (out["pnl_conversion_fee"] or 0.0),
+            2,
+        )
+    return out
+
+
 class CTraderProtocol:
     """cTrader TCP Protobuf framing protocol handler."""
 
@@ -435,13 +478,14 @@ class CTraderProtocol:
                     raw_price = getattr(deal, "executionPrice", None)
                     exec_price = self._service.normalize_position_price(raw_price, sym_name) if raw_price else None
                     close_detail = getattr(deal, "closePositionDetail", None)
-                    gross_profit = None
+                    fin = parse_close_position_financials(deal, close_detail)
+                    gross_profit = fin["gross_profit"]
+                    swap = fin["swap"]
+                    commission = fin["commission"]
+                    pnl_conversion_fee = fin["pnl_conversion_fee"]
+                    net_profit = fin["net_profit"]
                     closed_volume = None
                     if close_detail:
-                        raw_gp = getattr(close_detail, "grossProfit", None)
-                        money_digits = getattr(close_detail, "moneyDigits", 2) or 2
-                        if raw_gp is not None:
-                            gross_profit = float(raw_gp) / (10 ** money_digits)
                         raw_vol = getattr(close_detail, "closedVolume", None)
                         if raw_vol:
                             closed_volume = self._service.protocol_volume_to_lots(
@@ -462,6 +506,10 @@ class CTraderProtocol:
                         "symbol": sym_name,
                         "execution_price": exec_price,
                         "gross_profit": gross_profit,
+                        "swap": swap,
+                        "commission": commission,
+                        "pnl_conversion_fee": pnl_conversion_fee,
+                        "net_profit": net_profit,
                         "closed_volume": closed_volume,
                         "close_type": close_type_name,
                         "timestamp": getattr(deal, "executionTimestamp", int(time.time() * 1000)),

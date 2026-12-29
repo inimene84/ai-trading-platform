@@ -7,8 +7,10 @@ Exchange Protection, and Performance Metrics to clean up the main loop orchestra
 """
 
 import logging
+import math
 import os
 import asyncio
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import or_
@@ -38,6 +40,34 @@ logger = logging.getLogger(__name__)
 # ARBUSDT rows were closed at a bogus 0.00075 vs ~$0.08 entries, fabricating
 # +$856 of phantom P&L that poisoned every stat and the AI feedback loop.
 MAX_EXIT_PRICE_DEVIATION = 0.5
+_PARTIAL_PNL_RE = re.compile(r"partial PnL=\$([+-]?\d+(?:\.\d+)?)")
+
+
+def _as_finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def get_recorded_partial_pnl(trade) -> float:
+    """Return accumulated partial-TP realized P&L already closed on a paper trade."""
+    meta = getattr(trade, "broker_metadata", None)
+    if isinstance(meta, dict) and "partial_realized_pnl" in meta:
+        val = _as_finite_number(meta.get("partial_realized_pnl"))
+        if val is not None:
+            return val
+    notes = getattr(trade, "notes", None) or ""
+    # Live partial-TP writes the whole exchange leg's PnL onto every pyramid row.
+    if "PARTIAL_TP_DONE: live closed" in notes:
+        return 0.0
+    total = 0.0
+    for match in _PARTIAL_PNL_RE.finditer(notes):
+        try:
+            total += float(match.group(1))
+        except ValueError:
+            continue
+    return total
 
 
 def is_plausible_exit_price(entry_price, exit_price) -> bool:
@@ -60,7 +90,7 @@ def is_ctrader_trade(trade) -> bool:
     broker = broker_raw.lower() if isinstance(broker_raw, str) else ""
     if "binance" in broker:
         return False
-    if broker == "ctrader" or broker in {"ic", "icmarkets"}:
+    if broker.startswith("ctrader") or broker in {"ic", "icmarkets"}:
         return True
     position_id = getattr(trade, "broker_position_id", None)
     if isinstance(position_id, str) and position_id.strip():
@@ -79,10 +109,10 @@ def trades_for_direction_cap(all_open: list, broker_name: str) -> list:
     if name == "binance_futures":
         return [
             t for t in all_open
-            if (getattr(t, "broker", None) or "binance_futures") != "ctrader"
+            if not is_ctrader_trade(t)
         ]
     if name == "ctrader":
-        return [t for t in all_open if getattr(t, "broker", None) == "ctrader"]
+        return [t for t in all_open if is_ctrader_trade(t)]
     return list(all_open)
 
 
@@ -635,6 +665,8 @@ class TrailingStopManager:
 
             trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"])).all()
             for trade in trades:
+                if is_ctrader_trade(trade):
+                    continue
                 if not trade.entry_price:
                     continue
 
@@ -824,6 +856,8 @@ class PartialTPManager:
 
             trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"])).all()
             for trade in trades:
+                if is_ctrader_trade(trade):
+                    continue
                 if not trade.entry_price or not trade.quantity:
                     continue
                 notes = trade.notes or ""
@@ -855,12 +889,24 @@ class PartialTPManager:
 
                 if res.success:
                     filled_px = res.filled_price or current_price
-                    if trade.direction == "BUY":
-                        partial_pnl = (filled_px - trade.entry_price) * close_qty
+                    res_realized = _as_finite_number(getattr(res, "realized_pnl", None))
+                    res_comm = _as_finite_number(getattr(res, "commission", None)) or 0.0
+                    if res_realized is not None:
+                        partial_pnl = res_realized - res_comm
+                    elif trade.direction == "BUY":
+                        partial_pnl = (filled_px - trade.entry_price) * close_qty - res_comm
                     else:
-                        partial_pnl = (trade.entry_price - filled_px) * close_qty
+                        partial_pnl = (trade.entry_price - filled_px) * close_qty - res_comm
 
                     trade.quantity = trade.quantity - close_qty
+                    try:
+                        existing_meta = getattr(trade, "broker_metadata", None)
+                        meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+                        prev_partial = _as_finite_number(meta.get("partial_realized_pnl")) or 0.0
+                        meta["partial_realized_pnl"] = round(prev_partial + partial_pnl, 8)
+                        trade.broker_metadata = meta
+                    except AttributeError:
+                        pass
                     trade.notes = (notes + f" | PARTIAL_TP_DONE: closed {close_pct*100:.0f}% "
                                    f"({close_qty:.6f}) @ {filled_px:.6f}, partial PnL=${partial_pnl:+.4f}")
                     logger.info(f"  [ {symbol} ] PARTIAL TP: closed {close_pct*100:.0f}% ({close_qty:.6f}) @ {filled_px:.6f}")
@@ -899,11 +945,12 @@ class PartialTPManager:
         if not bars or len(bars) < 16:
             return
         try:
-            trades = (
-                db.query(Trade)
+            trades = [
+                t for t in db.query(Trade)
                 .filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"]))
                 .all()
-            )
+                if not is_ctrader_trade(t)
+            ]
             if not trades:
                 return
             # Symbol-level idempotency: any row already stamped → skip.

@@ -175,19 +175,26 @@ class SignalCandidateEngine:
             "CHF": "USDCHF",
         }
 
+    @classmethod
+    def _cooldown_key(cls, symbol: Any) -> str:
+        """Canonical instrument key so aliases (e.g. BTCUSDT/BTCUSD) share one cooldown."""
+        return cls._ctrader_instrument_key(symbol)
+
     def set_symbol_cooldown(self, symbol: str, duration_sec: Optional[int] = None) -> None:
         """Lock out a symbol from opening new positions after a stop-out or adverse exit."""
         duration = duration_sec if duration_sec is not None else self.cooldown_duration_sec
         expiry = time.time() + max(0, duration)
-        sym = str(symbol or "").upper()
+        raw_sym = str(symbol or "").upper()
+        sym = self._cooldown_key(raw_sym)
         self._symbol_cooldowns[sym] = expiry
+        label = sym if sym == raw_sym else f"{raw_sym} -> {sym}"
         logger.info(
-            f"[{sym}] Cooldown activated until "
+            f"[{label}] Cooldown activated until "
             f"{datetime.fromtimestamp(expiry, tz=timezone.utc).isoformat()} ({duration/60:.1f}m)"
         )
 
     def is_symbol_cooling_down(self, symbol: str) -> bool:
-        sym = str(symbol or "").upper()
+        sym = self._cooldown_key(symbol)
         expiry = self._symbol_cooldowns.get(sym)
         if not expiry:
             return False
@@ -1202,6 +1209,22 @@ class SignalCandidateEngine:
                 logger.debug(f"ADX computation fallback: {err}")
                 adx = 25.0
 
+        last_bar = bars[-1] if isinstance(bars[-1], dict) else {}
+        if "open" in last_bar and last_bar.get("open") is not None:
+            bar_open = float(last_bar["open"])
+            bar_range = max(highs[-1] - lows[-1], 1e-9)
+            lower_wick = min(last_close, bar_open) - lows[-1]
+            upper_wick = highs[-1] - max(last_close, bar_open)
+            bullish_rejection = bool(
+                last_close > bar_open or lower_wick >= 0.40 * bar_range
+            )
+            bearish_rejection = bool(
+                last_close < bar_open or upper_wick >= 0.40 * bar_range
+            )
+        else:
+            bullish_rejection = True
+            bearish_rejection = True
+
         return {
             "last_close": last_close,
             "atr": round(atr, 5),
@@ -1213,6 +1236,8 @@ class SignalCandidateEngine:
             "volatility_pct": round(volatility_pct, 3),
             "recent_high": max(highs[-10:]),
             "recent_low": min(lows[-10:]),
+            "bullish_rejection": bullish_rejection,
+            "bearish_rejection": bearish_rejection,
         }
 
     # ── Strategy 1: Momentum (Trend + Breakout Confirmation) ─────────────────
@@ -1374,18 +1399,25 @@ class SignalCandidateEngine:
             }
         return None
 
+    @classmethod
+    def _is_shadow_candidate(cls, strategy: str, direction: Optional[str] = None) -> bool:
+        del direction
+        return is_shadow_strategy(str(strategy or ""))
+
     def _record_shadow_signal(self, symbol: str, raw_signal: Dict[str, Any], now_ts: int) -> None:
         """Persist a shadow-only candidate to TradingSignal so shadow_tracker scores it."""
         strat = str(raw_signal.get("strategy") or "")
         direction = str(raw_signal.get("direction") or "").upper()
-        key = (symbol.upper(), strat.upper(), direction)
+        canon_sym = self._ctrader_instrument_key(symbol)
+        key = (canon_sym, strat.upper(), direction)
         cache = getattr(self, "_shadow_logged_until", None)
         if cache is None:
             cache = {}
             self._shadow_logged_until = cache
         if cache.get(key, 0) > now_ts:
             return
-        cache[key] = now_ts + 900
+        dedup_sec = max(60, int(os.getenv("SHADOW_SIGNAL_DEDUP_SEC", "3600")))
+        cache[key] = now_ts + dedup_sec
         try:
             from backend.database.connection import SessionLocal
             from backend.database.models import TradingSignal
@@ -1416,10 +1448,17 @@ class SignalCandidateEngine:
         if not self.timing_config["strategies_enabled"].get("slingshot", True):
             return None
 
-        # Rejection of extreme wick against prevailing higher timeframe trend
+        # Rejection of extreme wick aligned with prevailing higher-timeframe trend.
         price = features["last_close"]
         atr = self.stop_atr(features)
+        h1_trend = features.get("h1_trend")
         if features["trend"] == "BULLISH" and features["rsi"] < 42:
+            if h1_trend == "BEARISH":
+                logger.info(f"[{symbol}] SLINGSHOT veto: BUY pullback against H1 BEARISH trend")
+                return None
+            if not features.get("bullish_rejection", True):
+                logger.info(f"[{symbol}] SLINGSHOT veto: BUY pullback lacks closed bullish rejection candle")
+                return None
             # Bullish trend pulling back deeply, potential spring / slingshot long
             sl = round(features["recent_low"] - (0.3 * atr), 5)
             risk = max(price - sl, 0.5 * atr)
@@ -1432,9 +1471,16 @@ class SignalCandidateEngine:
                 "take_profit": tp,
                 "timing_mode": TimingMode.BAR_CLOSE,
                 "confidence": 0.80,
-                "reason": f"Slingshot pullback in bullish trend. Discounted entry near {price}.",
+                "reason": f"Slingshot pullback in bullish trend (H1={h1_trend or 'N/A'}). Discounted entry near {price}.",
             }
         elif features["trend"] == "BEARISH" and features["rsi"] > 58:
+            # Demo SELL book was 11W/21L -$22.42 when fading rallies without H1 downtrend confirmation.
+            if h1_trend and h1_trend != "BEARISH":
+                logger.info(f"[{symbol}] SLINGSHOT veto: SELL bounce requires H1 BEARISH trend (got {h1_trend})")
+                return None
+            if not features.get("bearish_rejection", True):
+                logger.info(f"[{symbol}] SLINGSHOT veto: SELL bounce lacks closed bearish rejection candle")
+                return None
             # Bearish trend rallying into resistance, slingshot short
             sl = round(features["recent_high"] + (0.3 * atr), 5)
             risk = max(sl - price, 0.5 * atr)
@@ -1447,7 +1493,7 @@ class SignalCandidateEngine:
                 "take_profit": tp,
                 "timing_mode": TimingMode.BAR_CLOSE,
                 "confidence": 0.80,
-                "reason": f"Slingshot bounce into resistance in bearish trend. Entry near {price}.",
+                "reason": f"Slingshot bounce into resistance in bearish trend (H1={h1_trend or 'N/A'}). Entry near {price}.",
             }
         return None
 
@@ -1825,10 +1871,14 @@ class SignalCandidateEngine:
                             logger.info(f"[{sym}] scan skip: {refuse}")
                             continue
 
-                        if is_shadow_strategy(str(raw_signal.get("strategy") or "")):
+                        if self._is_shadow_candidate(
+                            str(raw_signal.get("strategy") or ""),
+                            raw_signal.get("direction"),
+                        ):
                             self._record_shadow_signal(sym, raw_signal, now_ts)
                             logger.info(
-                                f"[{sym}] shadow-only candidate logged ({raw_signal.get('strategy')}); "
+                                f"[{sym}] shadow-only candidate logged "
+                                f"({raw_signal.get('strategy')} {raw_signal.get('direction')}); "
                                 "not queueing for live execution"
                             )
                             continue
@@ -1861,13 +1911,36 @@ class SignalCandidateEngine:
             await get_news_feed()
             await get_market_sentiment()
 
-            events = cal_res.get("events", [])
-            high_impact = [e for e in events if e.get("impact") == "high"]
+            if cal_res.get("is_mock"):
+                logger.info("Skipping macro scan: economic calendar returned mock fallback data")
+                return []
 
-            # Check for major-currency catalysts. Unmapped currencies are skipped
-            # instead of becoming a gold trade.
+            events = cal_res.get("events", [])
+            high_impact = [
+                e for e in events
+                if str(e.get("impact") or "").lower() == "high" and not e.get("is_mock")
+            ]
+
+            pre_arm_min = float(os.getenv("MACRO_PRE_ARM_MIN", "2"))
+            post_max_min = float(os.getenv("MACRO_POST_EVENT_MAX_MIN", "30"))
+            max_news_cands = max(1, int(os.getenv("MACRO_MAX_CANDIDATES_PER_SCAN", "3")))
+
+            # Check for major-currency catalysts inside the active UTC release window.
+            # Unmapped currencies are skipped instead of becoming a gold trade.
             self.prune_candidates()
-            for ev in high_impact[:3]:
+            for ev in high_impact:
+                if len(news_candidates) >= max_news_cands:
+                    break
+                now_ts = int(time.time())
+                ev_ts = ev.get("event_ts")
+                if ev_ts is not None:
+                    try:
+                        elapsed_min = (now_ts - float(ev_ts)) / 60.0
+                    except (TypeError, ValueError):
+                        continue
+                    if elapsed_min < -pre_arm_min or elapsed_min > post_max_min:
+                        continue
+
                 curr = str(ev.get("currency") or "USD").upper()
                 matched_sym = self.MACRO_CURRENCY_PAIRS.get(curr)
                 if not matched_sym:
@@ -1877,9 +1950,14 @@ class SignalCandidateEngine:
                         curr,
                     )
                     continue
+                if self.is_symbol_cooling_down(matched_sym):
+                    logger.info(f"[{matched_sym}] news scan skip: symbol in post-loss cooldown")
+                    continue
                 macro_block = entry_block_reason("ctrader", matched_sym, "MACRO_EVENT_POST_REACTION")
                 if macro_block:
                     logger.info(f"[{matched_sym}] news scan skip: {macro_block}")
+                    continue
+                if self._ctrader_venue_closed(matched_sym) or self._ctrader_entry_cutoff(matched_sym):
                     continue
                 # One live macro candidate per symbol: keying on the event name
                 # let 3 same-hour USD events arm 3 identical EURUSD candidates.
@@ -1902,8 +1980,35 @@ class SignalCandidateEngine:
                     )
                     continue
                 await self._attach_stop_atr(matched_sym, "ctrader", features)
-                direction = "BUY" if features["trend"] == "BULLISH" else "SELL"
+                m5_trend = features.get("trend")
+                if m5_trend not in ("BULLISH", "BEARISH"):
+                    logger.info(f"[{matched_sym}] news scan skip: M5 trend is NEUTRAL")
+                    continue
+                direction = "BUY" if m5_trend == "BULLISH" else "SELL"
+                h1_trend = features.get("h1_trend")
+                if (direction == "BUY" and h1_trend == "BEARISH") or (
+                    direction == "SELL" and h1_trend == "BULLISH"
+                ):
+                    logger.info(
+                        f"[{matched_sym}] news scan skip: {direction} conflicts with H1 {h1_trend}"
+                    )
+                    continue
+                rsi_val = float(features.get("rsi") or 50.0)
+                if (direction == "BUY" and rsi_val < 50.0) or (
+                    direction == "SELL" and rsi_val > 50.0
+                ):
+                    logger.info(
+                        f"[{matched_sym}] news scan skip: {direction} lacks RSI confirmation ({rsi_val})"
+                    )
+                    continue
                 entry = features["last_close"]
+                sig_atr = float(features.get("atr") or 0.0)
+                ema_slow = float(features.get("ema_slow") or entry)
+                if sig_atr > 0 and abs(entry - ema_slow) < 0.25 * sig_atr:
+                    logger.info(
+                        f"[{matched_sym}] news scan skip: insufficient post-event displacement"
+                    )
+                    continue
                 atr = self.stop_atr(features)
                 # Protection must sit on the correct side of entry. A short with
                 # a stop below and a target above is an inverted bracket that
@@ -1942,8 +2047,8 @@ class SignalCandidateEngine:
                     tp = raw_macro["take_profit"]
                 size_data = self._calculate_size(matched_sym, entry, sl, "ctrader")
 
-                now_ts = int(time.time())
-                earliest_exec = now_ts + (self.timing_config["post_reaction_delay_min"] * 60)
+                base_ts = max(now_ts, int(float(ev_ts))) if ev_ts is not None else now_ts
+                earliest_exec = base_ts + (self.timing_config["post_reaction_delay_min"] * 60)
                 latest_exec = earliest_exec + (self.timing_config["post_reaction_window_min"] * 60)
                 candidate = {
                     "id": f"sig-news-{uuid.uuid4().hex[:8]}",
@@ -2013,7 +2118,9 @@ class SignalCandidateEngine:
                 if cand["status"] == CandidateStatus.PENDING:
                     cand["status"] = CandidateStatus.READY
                 if cand["status"] == CandidateStatus.READY:
-                    if is_shadow_strategy(str(cand.get("strategy") or "")):
+                    if self._is_shadow_candidate(
+                        str(cand.get("strategy") or ""), cand.get("direction")
+                    ):
                         cand["status"] = CandidateStatus.CANCELLED
                         cand["cancel_reason"] = "shadow_strategy"
                         continue
@@ -2306,10 +2413,15 @@ class SignalCandidateEngine:
                 "candidate_id": candidate_id,
                 "error": block,
             }
-        if is_shadow_strategy(str(cand.get("strategy") or "")):
+        if self._is_shadow_candidate(
+            str(cand.get("strategy") or ""), cand.get("direction")
+        ):
             cand["status"] = CandidateStatus.CANCELLED
             cand["cancel_reason"] = "shadow_strategy"
-            msg = f"SHADOW_ONLY — strategy '{cand.get('strategy')}' is shadow-only"
+            msg = (
+                f"SHADOW_ONLY — strategy '{cand.get('strategy')}' "
+                f"({cand.get('direction')}) is shadow-only"
+            )
             logger.info(f"[{cand_sym}] execute refused: {msg}")
             return {
                 "success": False,
