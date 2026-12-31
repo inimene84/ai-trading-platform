@@ -559,6 +559,85 @@ class TradingLoopService:
             return list(legs or [])
         return [p for p in (legs or []) if self._leg_has_db_trade(str(p.get("symbol") or ""), db_syms)]
 
+    async def _evaluate_combined_htf_trend_gate(
+        self, symbol: str, direction: str
+    ) -> Optional[str]:
+        """Higher-timeframe trend gate for the combined strategy (H1 EMA200/480 + D1 EMA50/200)."""
+        if (os.getenv("COMBINED_HTF_TREND_GATE_ENABLED", "true") or "true").strip().lower() not in {
+            "1", "true", "yes", "on",
+        }:
+            return None
+        side = (direction or "").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            return None
+        from backend.services.binance_market_data import binance_market_data
+        from backend.services.signal_candidate_engine import SignalCandidateEngine
+
+        cache = getattr(self, "_combined_htf_cache", None)
+        if cache is None:
+            cache = {}
+            self._combined_htf_cache = cache
+
+        sym_u = str(symbol or "").upper()
+        now_m = time.monotonic()
+
+        h1_key = ("1h", sym_u)
+        h1_hit = cache.get(h1_key)
+        if h1_hit and (now_m - h1_hit[0]) < 300.0:
+            h1_ind = h1_hit[1]
+        else:
+            h1_ind = None
+            try:
+                h1_bars = await binance_market_data.get_klines(sym_u, interval="1h", limit=600)
+                h1_ind = SignalCandidateEngine._compute_htf_indicators(h1_bars or [])
+                if h1_ind:
+                    cache[h1_key] = (now_m, h1_ind)
+            except Exception as err:
+                logger.debug(f"[{sym_u}] combined HTF H1 fetch failed: {err}")
+
+        if h1_ind:
+            ema200 = float(h1_ind["h1_ema200"])
+            ema480 = float(h1_ind["h1_ema480"])
+            if side == "BUY" and not (ema200 > ema480):
+                return f"HTF trend gate: BUY blocked (H1 EMA200={ema200:.2f} <= EMA480={ema480:.2f})"
+            if side == "SELL" and not (ema200 < ema480):
+                return f"HTF trend gate: SELL blocked (H1 EMA200={ema200:.2f} >= EMA480={ema480:.2f})"
+
+        d1_key = ("1d", sym_u)
+        d1_hit = cache.get(d1_key)
+        if d1_hit and (now_m - d1_hit[0]) < 900.0:
+            d1_ind = d1_hit[1]
+        else:
+            d1_ind = None
+            try:
+                d1_bars = await binance_market_data.get_klines(sym_u, interval="1d", limit=250)
+                closed_d1 = (d1_bars or [])[:-1] if d1_bars and len(d1_bars) > 201 else (d1_bars or [])
+                closes = [float(b["close"]) for b in closed_d1 if b.get("close") is not None]
+                if len(closes) >= 200:
+                    def _ema(vals, span):
+                        k = 2.0 / (span + 1.0)
+                        e = sum(vals[:span]) / span
+                        for v in vals[span:]:
+                            e = v * k + e * (1.0 - k)
+                        return e
+                    d1_ind = {
+                        "close": closes[-1],
+                        "ema50": _ema(closes, 50),
+                        "ema200": _ema(closes, 200),
+                    }
+                    cache[d1_key] = (now_m, d1_ind)
+            except Exception as err:
+                logger.debug(f"[{sym_u}] combined HTF D1 fetch failed: {err}")
+
+        if d1_ind:
+            c, e50, e200 = d1_ind["close"], d1_ind["ema50"], d1_ind["ema200"]
+            if side == "BUY" and c < e50 and e50 < e200:
+                return f"HTF trend gate: BUY blocked (D1 close={c:.2f} < EMA50={e50:.2f} < EMA200={e200:.2f})"
+            if side == "SELL" and c > e50 and e50 > e200:
+                return f"HTF trend gate: SELL blocked (D1 close={c:.2f} > EMA50={e50:.2f} > EMA200={e200:.2f})"
+
+        return None
+
     def _reconcile_paper_phantom_legs(self, legs: list) -> list:
         """Drop paper legs with no open DB trade after a grace period (paper book only).
 
@@ -1646,6 +1725,14 @@ class TradingLoopService:
             # Keep decision metadata for signal persist even if the order fails.
             decision_snapshot = decision
 
+            if decision and not is_flatten_action(decision.action):
+                _htf_block = await self._evaluate_combined_htf_trend_gate(symbol, decision.action)
+                if _htf_block:
+                    logger.info(f"  [ {symbol} ] {_htf_block}")
+                    signal_status = "skipped"
+                    signal_reason = _htf_block
+                    decision = None
+
             if decision:
                 _signals = 1
                 signal_reason = "pyramid entry" if decision.is_pyramid else "entry decision"
@@ -2255,11 +2342,17 @@ class TradingLoopService:
                     )
                     trade.notes = (trade.notes or "") + f" | Closed via SL/TP ({res.mode}){extra_note}"
                     if "SL hit" in (trade.notes or "") or (pnl is not None and pnl < 0):
+                        # Keep SL cooldown scoped to Binance's own _sl_cooldown map;
+                        # calling signal_candidate_engine.set_symbol_cooldown() here
+                        # poisoned cTrader BTCUSD/ETHUSD for 45m on Binance paper SLs.
+                        self._sl_cooldown[symbol] = datetime.now(timezone.utc)
+                    if res.mode == "paper" and not self._is_live_binance():
                         try:
-                            from backend.services.signal_candidate_engine import signal_candidate_engine
-                            signal_candidate_engine.set_symbol_cooldown(symbol)
-                        except Exception as cd_err:
-                            logger.debug("Failed to set symbol cooldown on %s: %s", symbol, cd_err)
+                            ut.drop_paper_position_leg(
+                                trade.symbol, trade.direction, self._binance_order_session_id()
+                            )
+                        except Exception as _drop_err:
+                            logger.debug(f"  [ {symbol} ] paper leg cleanup after SL/TP close: {_drop_err}")
                     self._high_water.pop(trade.id, None)
                     if self._pyramid_mode:
                         remove_closed_pyramid_layer(self._pyramid_layers, trade)
@@ -2613,10 +2706,10 @@ class TradingLoopService:
         """Fallback: Fetch OHLCV bars via yfinance."""
         yf_symbol = self._to_yfinance_symbol(symbol)
         logger.info(f"  [{symbol}] fetching yfinance data as '{yf_symbol}'")
-        ticker = yf.Ticker(yf_symbol)
+        from backend.services import market_data_fallback
         interval = self._entry_bar_interval()
         period = "5d" if interval == "5m" else "1mo" if interval == "15m" else "3mo"
-        hist = ticker.history(period=period, interval=interval)
+        hist = market_data_fallback.history(yf_symbol, period=period, interval=interval)
         bars = []
         for i, row in hist.iterrows():
             bars.append({

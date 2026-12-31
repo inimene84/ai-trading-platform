@@ -95,6 +95,7 @@ VARIANTS: dict[str, VariantSpec] = {
     "A": VariantSpec("A", "Donchian ensemble 10-90d, exit at L/2-day low, 20d vol", (10, 20, 30, 60, 90), "half", 20),
     "Z9": VariantSpec("Z9", "Zarattini nine-model 5-360d, ratcheting midpoint trail, 90d vol", (5, 10, 20, 30, 60, 90, 150, 250, 360), "midpoint_ratchet", 90),
     "SHORT4": VariantSpec("SHORT4", "Short lookbacks 5/10/20/30 with ratcheting midpoint trail, 90d vol", (5, 10, 20, 30), "midpoint_ratchet", 90),
+    "CTREND": VariantSpec("CTREND", "Multi-horizon vol-scaled momentum trend gate (7/21/60/120d), 30d vol", (7, 21, 60, 120), "ctrend", 30),
     "BENCH": VariantSpec("BENCH", "Vol-scaled always-long benchmark (no trend gate), 90d vol", (), "none", 90),
 }
 DEFAULT_VARIANTS = ("A", "Z9", "BENCH")
@@ -242,12 +243,30 @@ def _state_midpoint_ratchet(df: pd.DataFrame, L: int) -> pd.Series:
     return pd.Series(out, index=df.index)
 
 
+def _state_ctrend(df: pd.DataFrame, lookbacks: Sequence[int], vol_window: int) -> pd.Series:
+    """Multi-horizon vol-scaled momentum score clipped to [0, 1] (cash when <= 0)."""
+    c = df["close"]
+    daily_vol = np.log(c).diff().rolling(vol_window).std().replace(0.0, np.nan)
+    parts = []
+    for L in lookbacks:
+        horizon_vol = daily_vol * math.sqrt(max(int(L), 1))
+        z = (c.pct_change(int(L)) / horizon_vol).replace([np.inf, -np.inf], np.nan)
+        parts.append(z)
+    if not parts:
+        return pd.Series(0.0, index=df.index)
+    score = pd.concat(parts, axis=1).mean(axis=1)
+    # Smoothly map positive multi-horizon z-score [0..2] -> [0..1]; bear/flat -> 0 (cash)
+    return (score / 2.0).clip(lower=0.0, upper=1.0).fillna(0.0)
+
+
 def ensemble_signal(df: pd.DataFrame, spec: "VariantSpec | Sequence[int]") -> pd.Series:
     """Mean of per-lookback 0/1 states (``none`` exit mode = always long, the benchmark)."""
     if not isinstance(spec, VariantSpec):  # backwards-compatible: plain lookbacks => Variant A rule
         spec = VariantSpec("custom", "", tuple(spec), "half", 20)
     if spec.exit_mode == "none":
         return pd.Series(1.0, index=df.index)
+    if spec.exit_mode == "ctrend":
+        return _state_ctrend(df, spec.lookbacks, spec.vol_window)
     fn = _state_half if spec.exit_mode == "half" else _state_midpoint_ratchet
     return pd.concat([fn(df, L) for L in spec.lookbacks], axis=1).mean(axis=1)
 

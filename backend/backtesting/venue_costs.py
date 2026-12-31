@@ -47,6 +47,7 @@ class VenueCostConfig:
     swap_long_pips: float
     swap_short_pips: float
     pip_size: float
+    commission_per_lot: float = 0.0
 
 
 def default_cost_config(venue: Venue, symbol: str = "") -> VenueCostConfig:
@@ -74,6 +75,7 @@ def default_cost_config(venue: Venue, symbol: str = "") -> VenueCostConfig:
         swap_long_pips=_f("BACKTEST_CTRADER_SWAP_LONG_PIPS", 0.4),
         swap_short_pips=_f("BACKTEST_CTRADER_SWAP_SHORT_PIPS", 0.6),
         pip_size=pip,
+        commission_per_lot=_f("BACKTEST_CTRADER_COMMISSION_PER_LOT", 0.0),
     )
 
 
@@ -168,6 +170,11 @@ def estimate_round_trip(
     asset = classify_symbol(symbol)
     entry_fee = fee_cost(notional, cfg.maker_fee if maker_entry else cfg.taker_fee)
     exit_fee = fee_cost(notional, cfg.maker_fee if maker_exit else cfg.taker_fee)
+    lot_commission = 0.0
+    if venue != "binance" and cfg.commission_per_lot > 0:
+        lot_commission = abs(float(lots or 1.0)) * abs(float(cfg.commission_per_lot))
+        entry_fee += 0.5 * lot_commission
+        exit_fee += 0.5 * lot_commission
     spread = spread_cost(notional, cfg.spread_bps)
     funding = 0.0
     swap = 0.0
@@ -187,6 +194,7 @@ def estimate_round_trip(
     return {
         "entry_fee": entry_fee,
         "exit_fee": exit_fee,
+        "lot_commission": lot_commission,
         "spread": spread,
         "funding": funding,
         "swap": swap,
