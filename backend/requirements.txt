@@ -62,3 +62,8 @@ pydantic-settings>=2.14.1
 PyYAML>=6.0
 python-dateutil>=2.8.2
 typing-extensions>=4.8.0
+
+# Security pins
+orjson>=3.11.0
+aiohttp>=3.14.3
+dnspython>=2.7.0
