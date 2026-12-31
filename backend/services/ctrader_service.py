@@ -48,6 +48,13 @@ from backend.services.multi_asset_bars import classify_symbol
 from backend.services.trading_mode import live_ctrader_orders_allowed
 from backend.utils.safe_errors import sanitize_log_text
 
+
+def _safe_log(value: object) -> str:
+    """Strip newlines to prevent log injection (CodeQL py/log-injection)."""
+    if value is None:
+        return ""
+    return str(value).replace("\n", " ").replace("\r", " ")
+
 logger = logging.getLogger(__name__)
 
 
@@ -2524,7 +2531,7 @@ class CTraderService(BrokerService):
                 return {}
             return {"stop_loss": row.stop_loss, "take_profit": row.take_profit}
         except Exception as exc:
-            logger.debug("cTrader amend: DB protection lookup failed for %s: %s", position_id, exc)
+            logger.debug("cTrader amend: DB protection lookup failed for %s: %s", _safe_log(position_id), _safe_log(exc))
             return {}
         finally:
             if db is not None:
@@ -2583,7 +2590,7 @@ class CTraderService(BrokerService):
             if bad:
                 logger.warning(
                     "cTrader amend %s: DB %s %s is through mark %s for %s — not re-sent",
-                    position_id, leg, val, mark, side,
+                    _safe_log(position_id), _safe_log(leg), _safe_log(val), _safe_log(mark), _safe_log(side),
                 )
                 return None, "db_through_mark"
         return val, "db"
@@ -2690,10 +2697,10 @@ class CTraderService(BrokerService):
             reactor.callFromThread(lambda: self._protocol._send(req, payload_type))
             logger.info(
                 "cTrader amend SL/TP sent for %s sl=%s tp=%s%s",
-                position_id,
-                stop_loss,
-                take_profit,
-                f" (kept: {kept})" if kept else "",
+                _safe_log(position_id),
+                _safe_log(stop_loss),
+                _safe_log(take_profit),
+                f" (kept: {_safe_log(kept)})" if kept else "",
             )
             return {
                 "status": "sent",
@@ -2703,7 +2710,7 @@ class CTraderService(BrokerService):
                 "kept": kept,
             }
         except Exception as e:
-            logger.error("cTrader amend SL/TP failed for %s: %s", position_id, e)
+            logger.error("cTrader amend SL/TP failed for %s: %s", _safe_log(position_id), _safe_log(e))
             return {"status": "error", "error": str(e), "position_id": str(position_id)}
 
     def restore_missing_stops(self) -> List[Dict[str, Any]]:

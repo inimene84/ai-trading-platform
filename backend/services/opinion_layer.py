@@ -33,6 +33,13 @@ from backend.services.skill_miner import skill_miner
 from backend.services.persona_adapter import run_all_personas, get_persona_weights, set_persona_weight
 from backend.jev.opinion import evaluate_opinion, jev_occupies_persona_slot, should_skip_personas
 
+
+def _safe_log(value: object) -> str:
+    """Strip newlines to prevent log injection (CodeQL py/log-injection)."""
+    if value is None:
+        return ""
+    return str(value).replace("\n", " ").replace("\r", " ")
+
 logger = logging.getLogger(__name__)
 
 def _get_trade_memory(symbol: str, limit: int = 5) -> dict:
@@ -825,7 +832,7 @@ async def analyze_symbol(
                     metadata={"persona": po.persona},
                 ))
         except Exception as e:
-            logger.error(f"Persona agents failed for {symbol}: {e}")
+            logger.error(f"Persona agents failed for {_safe_log(symbol)}: {_safe_log(e)}")
 
     # Layered LLM memory is unwired from this live opinion path.
     # Research/postmortem routes may still use the standalone service.
