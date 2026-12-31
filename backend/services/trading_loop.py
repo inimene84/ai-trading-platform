@@ -10,7 +10,6 @@ import structlog
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict
 
-import yfinance as yf
 from dotenv import load_dotenv
 
 from backend.database.connection import SessionLocal

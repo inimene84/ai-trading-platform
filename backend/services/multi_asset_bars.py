@@ -135,7 +135,6 @@ async def fetch_bars(symbol: str, timeframe: str = "1h", limit: int = 100) -> Di
         return {"symbol": sym, "asset_class": asset_class, "source": "ctrader", "data": _normalize_bars(raw)}
 
     # stocks / oil / index via yfinance
-    import yfinance as yf
 
     yf_map = {
         "USOIL": "CL=F", "UKOIL": "BZ=F", "WTI": "CL=F", "BRENT": "BZ=F",

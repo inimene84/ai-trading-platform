@@ -336,7 +336,7 @@ async def get_market_sentiment():
     neutral_count   = 0
 
     try:
-        import yfinance as yf
+        import yfinance as yf  # noqa: F401
         import concurrent.futures
         loop = asyncio.get_event_loop()
 

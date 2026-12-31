@@ -754,7 +754,6 @@ async def update_config(payload: ConfigUpdateRequest):
 @router.get("/markets/stocks")
 async def get_stocks():
     """Fetch live data for top stocks using yfinance."""
-    import yfinance as yf
     symbols = ["SPY", "AAPL", "MSFT", "NVDA", "TSLA", "META"]
     data = []
     for sym in symbols:
@@ -909,7 +908,6 @@ async def _fetch_mark_prices_for_symbols(symbols: set[str]) -> dict[str, float]:
 
     leftover = other - set(prices.keys())
     if leftover:
-        import yfinance as yf
 
         def _yf_closes() -> dict[str, float]:
             out: dict[str, float] = {}
@@ -1295,7 +1293,6 @@ async def run_analysis_on_demand(request: dict):
         return {"error": "AI analysis is disabled. Set AI_ANALYSIS_ENABLED=true in .env"}
 
     # Fetch bars using the trading loop's method
-    import yfinance as yf
     try:
         yf_sym = _to_yfinance_symbol(symbol)
         from backend.services import market_data_fallback
