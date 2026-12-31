@@ -1,0 +1,64 @@
+name: VPS Deploy
+
+# Manual-only deploy for a LIVE real-money trading system.
+# Deliberately NOT triggered on push to main — a production deploy must be an
+# explicit, typed operator action. Protects against accidental deploys when the
+# SSH_PRIVATE_KEY secret is later configured.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DEPLOY to confirm a live production deploy"
+        required: true
+        default: "no"
+
+# Never run two deploys at once — a rolling restart must be serialized.
+concurrency:
+  group: vps-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Optional: gate behind a GitHub `production` environment with required
+    # reviewers (Settings → Environments → production → Required reviewers).
+    environment: production
+    if: ${{ github.event.inputs.confirm == 'DEPLOY' }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fail closed if SSH secrets are missing
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          if [ -z "$SSH_PRIVATE_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::error::SSH_PRIVATE_KEY, SSH_HOST, and SSH_USER secrets must be configured in GitHub repo settings (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Deploy to VPS
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new \
+            "${SSH_USER}@${SSH_HOST}" 'bash -s' << 'REMOTE'
+          set -euo pipefail
+          PROJECT_DIR="${PROJECT_DIR:-/root/ai-trading-platform-v3}"
+          cd "$PROJECT_DIR"
+          # Force clean main matching origin (avoids exit 128 on divergent histories)
+          git fetch origin main
+          git checkout main
+          git reset --hard origin/main
+          git clean -fd
+          git log -1 --oneline
+          chmod +x scripts/hostinger_vps_apply.sh scripts/lib/vps_ssh_hygiene.sh 2>/dev/null || true
+          PROJECT_DIR="$PROJECT_DIR" ./scripts/hostinger_vps_apply.sh
+          REMOTE

@@ -1,0 +1,58 @@
+@import "tailwindcss";
+@source "../**/*.{ts,tsx,js,jsx,html}";
+
+@theme {
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-bg: #101410;
+  --color-surface: #171d18;
+  --color-raised: #212922;
+  --color-fg: #e7f0e4;
+  --color-muted: #a8b5ab;
+  --color-line: #314036;
+  --color-signal: #d6f25c;
+  --color-risk: #ff6a45;
+}
+
+.desk-one {
+  color: var(--color-fg);
+  background: var(--color-bg);
+}
+
+@layer base {
+  body {
+    @apply bg-[#0A0A0B] text-white antialiased;
+    font-family: 'Inter', sans-serif;
+  }
+}
+
+@layer utilities {
+  .scrollbar-default::-webkit-scrollbar { width: 6px; height: 6px; }
+  .scrollbar-default::-webkit-scrollbar-track { background: transparent; }
+  .scrollbar-default::-webkit-scrollbar-thumb { @apply bg-zinc-800 rounded-full; }
+  .scrollbar-default::-webkit-scrollbar-thumb:hover { @apply bg-zinc-700; }
+}
+
+/* Compact layout for smaller displays (non-TV monitors) */
+@media (max-width: 1280px) {
+  .app-root {
+    zoom: 0.94;
+  }
+}
+
+@media (max-width: 1024px) {
+  .app-root {
+    zoom: 0.9;
+  }
+}
+
+@media (max-width: 768px) {
+  .app-root {
+    zoom: 1;
+  }
+}
+
+@layer components {
+  .trading-panel { @apply bg-[#141416] border border-[#232326] rounded-xl overflow-hidden; }
+  .data-label { @apply text-[10px] uppercase tracking-wider text-zinc-500 font-medium; }
+  .data-value { @apply font-mono text-sm; }
+}

@@ -1,0 +1,78 @@
+# ── Python ───────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+*.egg
+.eggs/
+
+# ── Virtual environments ─────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── IDE / Editor ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+*.bak-*
+*~
+
+# ── Secrets & local config ───────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+.env.hostinger
+
+# ── Database ─────────────────────────────────────────────────────────────────
+*.db
+*.sqlite3
+
+# ── Node / Frontend ──────────────────────────────────────────────────────────
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/src/tailwind-generated.css
+frontend/src/tailwind-output.css
+frontend/src/tw-build.css
+
+# ── Testing ──────────────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+test_strat.py
+
+# ── OS ───────────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+# VPS-specific
+*.log
+.build.log
+hedge_fund.db
+
+# ── Qdrant runtime storage (binary / auto-generated) ─────────────────────────
+qdrant-storage/
+FETCH_HEAD
+
+# Ad-hoc/experimental scripts — never commit (may contain live secrets)
+scratch/
+.firecrawl/
+
+# Extra secret-bearing files
+*.pem
+*.key
+secrets.*
+.secrets
+MEMORY.md
+
+# Jesse GPU training artifacts (stay on the VPS; never commit binaries or candles)
+jesse_quant/storage/
+jesse_quant/.venv/
+*.joblib
+*.rejected.pt
+
+# MCP configs hold bearer tokens — never commit
+.kimi-code/mcp.json
+.cursor/mcp.json
