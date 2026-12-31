@@ -171,7 +171,7 @@ async def test_shadow_fade_does_not_block_live_strategy_or_execute_when_forced(m
         "reason": "fade test",
     }
     macro_sig = {
-        "strategy": "MACRO_EVENT_POST_REACTION",
+        "strategy": "TEST_ACTIVE_STRATEGY",
         "direction": "BUY",
         "entry_price": 1.1000,
         "stop_loss": 1.0980,
@@ -195,7 +195,7 @@ async def test_shadow_fade_does_not_block_live_strategy_or_execute_when_forced(m
 
     shadow_spy.assert_called_once()
     assert len(generated) == 1
-    assert generated[0]["strategy"] == "MACRO_EVENT_POST_REACTION"
+    assert generated[0]["strategy"] == "TEST_ACTIVE_STRATEGY"
 
     # Even if a shadow candidate is injected directly and forced, execute refuses and cancels it
     engine.candidates["sh-1"] = {

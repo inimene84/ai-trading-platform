@@ -652,7 +652,7 @@ class CTraderProtocol:
             from twisted.internet import reactor
             from twisted.internet.task import LoopingCall
 
-            call = self._heartbeat_call
+            call = getattr(self, "_heartbeat_call", None)
             if call is not None and call.running:
                 return
             call = LoopingCall(self._send_heartbeat)
@@ -680,7 +680,7 @@ class CTraderProtocol:
         return None
 
     def _stop_heartbeat(self) -> None:
-        call = self._heartbeat_call
+        call = getattr(self, "_heartbeat_call", None)
         self._heartbeat_call = None
         if call is None:
             return

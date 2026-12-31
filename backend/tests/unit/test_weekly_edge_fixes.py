@@ -179,8 +179,9 @@ async def test_blacklist_keeps_open_symbols_for_management():
     )
 
     mock_db = MagicMock()
-    mock_db.query.return_value.filter.return_value.distinct.return_value.all.return_value = [
-        ("DOGEUSDT",)
+    from types import SimpleNamespace
+    mock_db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(symbol="DOGEUSDT", broker="binance_futures", exchange="binance", broker_position_id=None)
     ]
 
     with patch("backend.services.trading_loop.SessionLocal", return_value=mock_db):
