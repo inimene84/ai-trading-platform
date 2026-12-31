@@ -2255,11 +2255,10 @@ class TradingLoopService:
                     )
                     trade.notes = (trade.notes or "") + f" | Closed via SL/TP ({res.mode}){extra_note}"
                     if "SL hit" in (trade.notes or "") or (pnl is not None and pnl < 0):
-                        try:
-                            from backend.services.signal_candidate_engine import signal_candidate_engine
-                            signal_candidate_engine.set_symbol_cooldown(symbol)
-                        except Exception as cd_err:
-                            logger.debug("Failed to set symbol cooldown on %s: %s", symbol, cd_err)
+                        # Keep SL cooldown scoped to Binance's own _sl_cooldown map;
+                        # calling signal_candidate_engine.set_symbol_cooldown() here
+                        # poisoned cTrader BTCUSD/ETHUSD for 45m on Binance paper SLs.
+                        self._sl_cooldown[symbol] = datetime.now(timezone.utc)
                     self._high_water.pop(trade.id, None)
                     if self._pyramid_mode:
                         remove_closed_pyramid_layer(self._pyramid_layers, trade)
@@ -2613,10 +2612,10 @@ class TradingLoopService:
         """Fallback: Fetch OHLCV bars via yfinance."""
         yf_symbol = self._to_yfinance_symbol(symbol)
         logger.info(f"  [{symbol}] fetching yfinance data as '{yf_symbol}'")
-        ticker = yf.Ticker(yf_symbol)
+        from backend.services import market_data_fallback
         interval = self._entry_bar_interval()
         period = "5d" if interval == "5m" else "1mo" if interval == "15m" else "3mo"
-        hist = ticker.history(period=period, interval=interval)
+        hist = market_data_fallback.history(yf_symbol, period=period, interval=interval)
         bars = []
         for i, row in hist.iterrows():
             bars.append({

@@ -111,6 +111,10 @@ class CTraderProtocol:
         self._subscribed_spot_ids: set[int] = set()
         # (symbolId, ProtoOATrendbarPeriod) pairs with a live trendbar stream.
         self._subscribed_live_trendbars: set[tuple[int, int]] = set()
+        # Periodic client heartbeat (ProtoHeartbeatEvent, payload 51). Spotware
+        # closes a session that sends nothing for ~60s; replying to the broker's
+        # own heartbeats is not enough when it stops sending them.
+        self._heartbeat_call = None
 
     def connectionMade(self, transport):
         self.transport = transport
@@ -316,6 +320,7 @@ class CTraderProtocol:
                 self._service._authenticated = True
                 self._service._protocol = self
                 self._service._auth_event.set()
+                self._start_heartbeat()
 
                 # 1. Fetch balance & account specs
                 req_trader = msgs.ProtoOATraderReq()
@@ -628,7 +633,57 @@ class CTraderProtocol:
         logger.info("cTrader sending Account Auth (2102) for %s", req.ctidTraderAccountId)
         self._send(req, 2102)
 
+    def _start_heartbeat(self) -> None:
+        """Send ProtoHeartbeatEvent every 10s on the reactor thread.
+
+        Runs on the reactor thread (called from the account-auth handler).
+        Idempotent per connection: a running loop is never started twice, and
+        connectionLost stops it, so reconnects cannot stack loops.
+        """
+        try:
+            from twisted.internet import reactor
+            from twisted.internet.task import LoopingCall
+
+            call = self._heartbeat_call
+            if call is not None and call.running:
+                return
+            call = LoopingCall(self._send_heartbeat)
+            call.clock = reactor
+            self._heartbeat_call = call
+            d = call.start(10.0, now=False)
+            d.addErrback(self._heartbeat_failed)
+            logger.info("cTrader heartbeat loop started (every 10s)")
+        except Exception as e:
+            logger.warning(f"cTrader heartbeat loop could not start: {e}")
+
+    def _send_heartbeat(self) -> None:
+        try:
+            if not self.transport:
+                return
+            from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoHeartbeatEvent
+
+            self._send(ProtoHeartbeatEvent(), 51)
+            logger.debug("cTrader heartbeat sent")
+        except Exception as e:
+            logger.warning(f"cTrader heartbeat send failed: {e}")
+
+    def _heartbeat_failed(self, failure):
+        logger.warning(f"cTrader heartbeat loop stopped: {failure.getErrorMessage()}")
+        return None
+
+    def _stop_heartbeat(self) -> None:
+        call = self._heartbeat_call
+        self._heartbeat_call = None
+        if call is None:
+            return
+        try:
+            if call.running:
+                call.stop()
+        except Exception as e:
+            logger.debug(f"cTrader heartbeat loop stop failed: {e}")
+
     def connectionLost(self, reason):
+        self._stop_heartbeat()
         logger.warning(f"cTrader connection lost: {reason}")
         was_authenticated = self._service._authenticated
         self._service._connected = False
@@ -1252,6 +1307,20 @@ class CTraderService(BrokerService):
     def max_protective_distance(cls, symbol: str, entry: float) -> float:
         pip = float(cls.pip_size_for(symbol))
         entry_abs = abs(float(entry) or 0.0)
+        name = cls.normalize_symbol_name(symbol) if symbol else ""
+        asset = classify_symbol(name) if name else "forex"
+        if asset == "crypto":
+            try:
+                pct = float(os.getenv("CTRADER_MAX_CRYPTO_STOP_PCT", "0.06") or 0.06)
+            except (TypeError, ValueError):
+                pct = 0.06
+            return max(pip * cls.MAX_FX_STOP_PIPS, entry_abs * max(pct, 0.012))
+        if asset == "metal":
+            try:
+                pct = float(os.getenv("CTRADER_MAX_METAL_STOP_PCT", "0.03") or 0.03)
+            except (TypeError, ValueError):
+                pct = 0.03
+            return max(pip * cls.MAX_FX_STOP_PIPS, entry_abs * max(pct, 0.012))
         return max(pip * cls.MAX_FX_STOP_PIPS, entry_abs * 0.012)
 
     @classmethod

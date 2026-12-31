@@ -588,6 +588,48 @@ class SignalCandidateEngine:
             for c in self.candidates.values()
         )
 
+    def _executed_twin_closed_in_profit(self, cand: Dict[str, Any]) -> bool:
+        """True if an EXECUTED candidate's corresponding trade closed with pnl > 0."""
+        raw_pnl = cand.get("closed_pnl")
+        if raw_pnl is None:
+            raw_pnl = cand.get("pnl")
+        if raw_pnl is not None:
+            try:
+                return float(raw_pnl) > 0.0
+            except (TypeError, ValueError):
+                pass
+        order_id = (cand.get("execution_result") or {}).get("order_id")
+        if not order_id:
+            return False
+        db = None
+        try:
+            from backend.database.connection import SessionLocal
+            from backend.database.models import Trade
+
+            db = SessionLocal()
+            row = (
+                db.query(Trade)
+                .filter(Trade.broker_order_id == str(order_id))
+                .order_by(Trade.id.desc())
+                .first()
+            )
+            if (
+                row is not None
+                and str(row.status or "").lower() == "closed"
+                and row.pnl is not None
+                and float(row.pnl) > 0.0
+            ):
+                return True
+        except Exception:
+            return False
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+        return False
+
     def _has_recent_executed_twin(
         self,
         symbol: str,
@@ -602,7 +644,8 @@ class SignalCandidateEngine:
         Missing timestamps fail closed — a filled twin with no clock must not
         be treated as stale enough to re-arm. When match_strategy is False,
         any strategy on the same symbol+direction counts (stops cross-strategy
-        re-arm after a fill).
+        re-arm after a fill). A twin that already closed in profit (pnl > 0)
+        does not block same-direction re-arm.
         """
         now = int(now_ts if now_ts is not None else time.time())
         sym = str(symbol or "").upper()
@@ -620,6 +663,8 @@ class SignalCandidateEngine:
             if epoch is None:
                 return True
             if now - epoch < RECENT_EXECUTED_REARM_SECONDS:
+                if self._executed_twin_closed_in_profit(cand):
+                    continue
                 return True
         return False
 
@@ -818,7 +863,7 @@ class SignalCandidateEngine:
         seen_syms: Set[str] = set()
 
         def _apply(sym: str, direction: str) -> None:
-            s = str(sym or "").upper()
+            s = self._ctrader_instrument_key(sym)
             if len(s) < 6:
                 return
             sign = 1.0 if str(direction or "").upper() == "BUY" else -1.0
@@ -827,7 +872,7 @@ class SignalCandidateEngine:
 
         try:
             for p in (ctrader_service.get_positions() or []):
-                sym = str(p.get("symbol") or "").upper()
+                sym = self._ctrader_instrument_key(p.get("symbol"))
                 if not sym:
                     continue
                 seen_syms.add(sym)
@@ -836,8 +881,9 @@ class SignalCandidateEngine:
             logger.warning(f"Could not read broker positions for exposure: {err}")
         try:
             for row in open_ctrader_db_positions():
-                sym = str(row.get("symbol") or "").upper()
+                sym = self._ctrader_instrument_key(row.get("symbol"))
                 if sym and sym not in seen_syms:
+                    seen_syms.add(sym)
                     _apply(sym, row.get("direction"))
         except Exception as err:
             logger.warning(f"Could not read DB positions for exposure: {err}")
@@ -852,7 +898,7 @@ class SignalCandidateEngine:
         cap = float(self.execution_config.get("max_currency_exposure") or 0)
         if cap <= 0:
             return True
-        sym = str(symbol or "").upper()
+        sym = self._ctrader_instrument_key(symbol)
         if len(sym) < 6:
             return True
         exposure = self._open_ctrader_currency_exposure()
@@ -1099,11 +1145,11 @@ class SignalCandidateEngine:
         try:
             if broker == "ctrader":
                 bars = await asyncio.to_thread(
-                    ctrader_service.get_trendbars, symbol, tf, count=40
+                    ctrader_service.get_trendbars, symbol, tf, count=60
                 )
             else:
                 bars = await binance_market_data.get_klines(
-                    symbol, interval=tf_to_binance_interval(tf), limit=40
+                    symbol, interval=tf_to_binance_interval(tf), limit=60
                 )
             slow = self._compute_features(bars)
             if slow and slow.get("atr"):
@@ -1113,8 +1159,197 @@ class SignalCandidateEngine:
                 # Higher-timeframe trend context for counter-trend gating
                 # (FADE shorts into H1 rallies were the biggest losing cohort).
                 features["h1_trend"] = slow["trend"]
+            if bars and len(bars) >= (21 if broker == "ctrader" else 25):
+                # cTrader get_trendbars() already returns only closed candles;
+                # Binance klines include the currently forming candle as bars[-1].
+                closed_h1 = bars if broker == "ctrader" else bars[:-1]
+                h1_closes = [float(b["close"]) for b in closed_h1]
+                prev20 = closed_h1[-21:-1]
+                if len(prev20) >= 20:
+                    k50 = 2.0 / (min(50, len(h1_closes)) + 1.0)
+                    ema50 = h1_closes[0]
+                    for px in h1_closes[1:]:
+                        ema50 = (px * k50) + (ema50 * (1.0 - k50))
+                    features["h1_close"] = h1_closes[-1]
+                    features["h1_prev20_high"] = max(float(b["high"]) for b in prev20)
+                    features["h1_prev20_low"] = min(float(b["low"]) for b in prev20)
+                    features["h1_ema50"] = round(ema50, 5)
+                    features["h1_bar_ts"] = (
+                        closed_h1[-1].get("time")
+                        or closed_h1[-1].get("date")
+                        or closed_h1[-1].get("open_time")
+                    )
+            if self._htf_filter_enabled() and tf == "H1":
+                htf_bars = await self._fetch_htf_h1_bars(symbol, broker, bars or [])
+                htf_ind = self._compute_htf_indicators(htf_bars)
+                if htf_ind:
+                    features.update(htf_ind)
         except Exception as err:
             logger.warning(f"{symbol}: {tf} stop ATR unavailable ({err}); using signal ATR")
+
+    @staticmethod
+    def _htf_filter_enabled() -> bool:
+        return (os.getenv("HTF_FILTER_ENABLED", "false") or "false").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+
+    @staticmethod
+    def _htf_filter_strategies() -> set:
+        raw = os.getenv(
+            "HTF_FILTER_STRATEGIES",
+            "DONCHIAN_H1_BREAKOUT,SLINGSHOT_PULLBACK_REENTRY",
+        ) or ""
+        return {s.strip().upper() for s in raw.split(",") if s.strip()}
+
+    @staticmethod
+    def _htf_max_atr_pct() -> float:
+        try:
+            return float(os.getenv("HTF_FILTER_MAX_ATR_PCT", "0.022") or 0.022)
+        except (TypeError, ValueError):
+            return 0.022
+
+    @staticmethod
+    def _compute_htf_indicators(bars: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Compute H1 EMA200, EMA480 (adjust=False) and ATR(14)/price on closed H1 bars."""
+        if not bars or len(bars) < 481:
+            return None
+        closed = bars[:-1] if len(bars) > 480 else bars
+        if len(closed) < 480:
+            return None
+        closes = [float(b["close"]) for b in closed]
+        highs = [float(b["high"]) for b in closed]
+        lows = [float(b["low"]) for b in closed]
+        k200 = 2.0 / 201.0
+        k480 = 2.0 / 481.0
+        ema200 = closes[0]
+        ema480 = closes[0]
+        for px in closes[1:]:
+            ema200 = (px * k200) + (ema200 * (1.0 - k200))
+            ema480 = (px * k480) + (ema480 * (1.0 - k480))
+        trs = []
+        for i in range(len(closed) - 14, len(closed)):
+            tr = max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+            trs.append(tr)
+        atr14 = sum(trs) / len(trs) if trs else 0.0
+        price = closes[-1]
+        if price <= 0 or atr14 <= 0:
+            return None
+        bar_ts = (
+            closed[-1].get("time")
+            or closed[-1].get("date")
+            or closed[-1].get("open_time")
+        )
+        return {
+            "h1_ema200": round(ema200, 5),
+            "h1_ema480": round(ema480, 5),
+            "h1_atr14": round(atr14, 5),
+            "h1_atr_pct": round(atr14 / price, 6),
+            "h1_htf_bar_ts": str(bar_ts) if bar_ts is not None else "",
+        }
+
+    async def _fetch_htf_h1_bars(
+        self, symbol: str, broker: str, existing_bars: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Ensure >=485 H1 bars for EMA480; caches 5 min per symbol."""
+        if existing_bars and len(existing_bars) >= 485:
+            return existing_bars
+        cache = getattr(self, "_htf_bar_cache", None)
+        if cache is None:
+            cache = {}
+            self._htf_bar_cache = cache
+        canon = self._ctrader_instrument_key(symbol)
+        now_m = time.monotonic()
+        hit = cache.get(canon)
+        if hit and (now_m - hit[0]) < 300.0 and len(hit[1]) >= 485:
+            return hit[1]
+        fetched: List[Dict[str, Any]] = []
+        asset = classify_symbol(symbol)
+        if asset == "crypto":
+            try:
+                bsym = canon if canon.endswith("USDT") else (canon + "T" if canon.endswith("USD") else canon)
+                fetched = await binance_market_data.get_klines(bsym, interval="1h", limit=600)
+            except Exception as err:
+                logger.debug(f"[{symbol}] HTF Binance H1 fetch failed: {err}")
+        else:
+            try:
+                from backend.services.market_data_fallback import history_with_source
+                df, _src = await asyncio.to_thread(history_with_source, symbol, "2mo", "1h")
+                if df is not None and len(df) >= 485:
+                    for idx, row in df.iterrows():
+                        fetched.append({
+                            "date": str(idx),
+                            "open": float(row["Open"]),
+                            "high": float(row["High"]),
+                            "low": float(row["Low"]),
+                            "close": float(row["Close"]),
+                            "volume": float(row.get("Volume", 0.0) or 0.0),
+                        })
+            except Exception as err:
+                logger.debug(f"[{symbol}] HTF fallback H1 fetch failed: {err}")
+        if len(fetched) >= 485:
+            cache[canon] = (now_m, fetched)
+            return fetched
+        return existing_bars
+
+    def _evaluate_htf_filter(
+        self, symbol: str, strategy: str, direction: str, features: Dict[str, Any]
+    ) -> Optional[str]:
+        """HTF EMA200 vs EMA480 + ATR(14)/price < 2.2% filter. Returns veto reason or None."""
+        if not self._htf_filter_enabled():
+            return None
+        strat_key = (strategy or "").strip().upper()
+        if strat_key not in self._htf_filter_strategies():
+            return None
+        side = (direction or "").strip().upper()
+        ema200 = features.get("h1_ema200")
+        ema480 = features.get("h1_ema480")
+        atr_pct = features.get("h1_atr_pct")
+        bar_ts = str(features.get("h1_htf_bar_ts") or features.get("h1_bar_ts") or "")
+        max_atr = self._htf_max_atr_pct()
+        reason = None
+        if ema200 is None or ema480 is None or atr_pct is None:
+            reason = "HTF filter veto: insufficient H1 history for EMA480/ATR14"
+        elif float(atr_pct) >= max_atr:
+            reason = f"HTF filter veto: H1 ATR14/price {float(atr_pct)*100:.2f}% >= {max_atr*100:.2f}%"
+        elif side == "BUY" and not (float(ema200) > float(ema480)):
+            reason = f"HTF filter veto: BUY blocked (H1 EMA200={float(ema200):.2f} <= EMA480={float(ema480):.2f})"
+        elif side == "SELL" and not (float(ema200) < float(ema480)):
+            reason = f"HTF filter veto: SELL blocked (H1 EMA200={float(ema200):.2f} >= EMA480={float(ema480):.2f})"
+        if reason:
+            logged = getattr(self, "_htf_veto_logged", None)
+            if logged is None:
+                logged = {}
+                self._htf_veto_logged = logged
+            log_key = (strat_key, self._ctrader_instrument_key(symbol), side)
+            if logged.get(log_key) != bar_ts or not bar_ts:
+                logged[log_key] = bar_ts
+                logger.info(f"[{symbol}] {strat_key} {reason} (bar={bar_ts or 'n/a'})")
+        return reason
+
+    @staticmethod
+    def _strategy_risk_pct_override(strategy: Optional[str]) -> Optional[float]:
+        if not strategy:
+            return None
+        raw = (os.getenv("STRATEGY_RISK_PCT_OVERRIDES") or "").strip()
+        if not raw:
+            return None
+        target = strategy.strip().upper()
+        for part in raw.split(","):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            if k.strip().upper() == target:
+                try:
+                    val = float(v.strip())
+                    if val > 0:
+                        return val
+                except ValueError:
+                    return None
+        return None
 
     @staticmethod
     def _compute_features(bars: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1400,9 +1635,88 @@ class SignalCandidateEngine:
         return None
 
     @classmethod
-    def _is_shadow_candidate(cls, strategy: str, direction: Optional[str] = None) -> bool:
-        del direction
-        return is_shadow_strategy(str(strategy or ""))
+    def _is_shadow_candidate(
+        cls,
+        strategy: str,
+        direction: Optional[str] = None,
+        symbol: Optional[str] = None,
+    ) -> bool:
+        return is_shadow_strategy(
+            str(strategy or ""), direction=direction, symbol=symbol
+        )
+
+    @staticmethod
+    def _is_fx_session_blocked(
+        symbol: str, broker: str, now_dt: Optional[datetime] = None
+    ) -> bool:
+        """Block FX/metal M5 scans during dead Asian wide-spread hours (e.g. 0-6 UTC)."""
+        if broker != "ctrader":
+            return False
+        raw = (os.getenv("CTRADER_FX_BLOCK_HOURS_UTC") or "").strip()
+        if not raw:
+            return False
+        asset = classify_symbol(symbol)
+        if asset not in ("forex", "metal"):
+            return False
+        dt = now_dt or datetime.now(timezone.utc)
+        hr = dt.astimezone(timezone.utc).hour if dt.tzinfo else dt.hour
+        for part in raw.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if "-" in token:
+                try:
+                    start_s, end_s = token.split("-", 1)
+                    start_h, end_h = int(start_s), int(end_s)
+                    if start_h <= end_h and start_h <= hr < end_h:
+                        return True
+                    if start_h > end_h and (hr >= start_h or hr < end_h):
+                        return True
+                except ValueError:
+                    continue
+            else:
+                try:
+                    if hr == int(token):
+                        return True
+                except ValueError:
+                    continue
+        return False
+
+    @classmethod
+    def _devils_advocate_size_mult(cls, symbol: str, direction: str) -> float:
+        """Smooth 0.5x size dampener when recent Devil's Advocate risk_score >= 75."""
+        if (os.getenv("DEVILS_ADVOCATE_HIGH_RISK_DAMPEN", "false") or "false").strip().lower() not in {
+            "1", "true", "yes", "on",
+        }:
+            return 1.0
+        try:
+            from datetime import timedelta
+            from backend.database.connection import SessionLocal
+            from backend.database.models import DevilsAdvocateEvent
+
+            canon = cls._ctrader_instrument_key(symbol)
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=2)
+            db = SessionLocal()
+            try:
+                rows = (
+                    db.query(DevilsAdvocateEvent)
+                    .filter(
+                        DevilsAdvocateEvent.created_at >= cutoff,
+                        DevilsAdvocateEvent.direction == str(direction or "").upper(),
+                        DevilsAdvocateEvent.risk_score >= 75,
+                    )
+                    .order_by(DevilsAdvocateEvent.id.desc())
+                    .limit(10)
+                    .all()
+                )
+                for r in rows:
+                    if cls._ctrader_instrument_key(r.symbol) == canon:
+                        return 0.5
+            finally:
+                db.close()
+        except Exception:
+            pass
+        return 1.0
 
     def _record_shadow_signal(self, symbol: str, raw_signal: Dict[str, Any], now_ts: int) -> None:
         """Persist a shadow-only candidate to TradingSignal so shadow_tracker scores it."""
@@ -1442,6 +1756,110 @@ class SignalCandidateEngine:
                 db.close()
         except Exception as err:
             logger.debug(f"[{symbol}] shadow signal persist skipped: {err}")
+
+    # ── Strategy 5: Donchian H1 Breakout (Crypto-Only Trend Continuation) ────
+    def _evaluate_donchian_h1(self, symbol: str, features: Dict[str, Any], broker: str) -> Optional[Dict[str, Any]]:
+        """20-bar H1 Donchian breakout aligned with H1 EMA50 (crypto-only).
+
+        62-day walk-forward net of $7/lot + spread: BTCUSD +13.30R (PF 1.44, n=64),
+        ETHUSD +2.30R (PF 1.07, n=58), both BUY and SELL positive. FX/gold failed
+        breakout tests and are excluded by DONCHIAN_H1_SYMBOLS.
+        """
+        enabled = (os.getenv("DONCHIAN_H1_LIVE_ENABLED", "false") or "false").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        if not enabled or broker != "ctrader":
+            return None
+        if not self.timing_config["strategies_enabled"].get("donchian_h1", True):
+            return None
+
+        canon = self._ctrader_instrument_key(symbol)
+        allowed = {
+            self._ctrader_instrument_key(s)
+            for s in (os.getenv("DONCHIAN_H1_SYMBOLS", "BTCUSD,ETHUSD") or "").split(",")
+            if s.strip()
+        }
+        if canon not in allowed:
+            return None
+
+        h1_close = features.get("h1_close")
+        hh = features.get("h1_prev20_high")
+        ll = features.get("h1_prev20_low")
+        ema50 = features.get("h1_ema50")
+        if h1_close is None or hh is None or ll is None or ema50 is None:
+            return None
+
+        direction = None
+        if float(h1_close) > float(hh) and float(h1_close) > float(ema50):
+            direction = "BUY"
+        elif float(h1_close) < float(ll) and float(h1_close) < float(ema50):
+            direction = "SELL"
+        if not direction:
+            return None
+
+        h1_bar_ts = features.get("h1_bar_ts")
+        if h1_bar_ts is not None:
+            seen = getattr(self, "_donchian_h1_fired", None)
+            if seen is not None and seen.get(canon) == h1_bar_ts:
+                return None
+
+        price = float(features["last_close"])
+        atr = self.stop_atr(features)
+        if atr <= 0:
+            return None
+
+        max_drift_atr = self._donchian_h1_max_drift_atr()
+        drift = (price - float(hh)) if direction == "BUY" else (float(ll) - price)
+        if max_drift_atr > 0 and drift > (max_drift_atr * atr):
+            logger.info(
+                f"[{symbol}] DONCHIAN_H1 veto: {direction} drift {drift:.5f} > "
+                f"{max_drift_atr:.2f}xATR ({max_drift_atr * atr:.5f})"
+            )
+            return None
+
+        if direction == "BUY":
+            sl = round(price - (1.5 * atr), 5)
+            tp = round(price + (3.5 * atr), 5)
+        else:
+            sl = round(price + (1.5 * atr), 5)
+            tp = round(price - (3.5 * atr), 5)
+
+        return {
+            "strategy": "DONCHIAN_H1_BREAKOUT",
+            "direction": direction,
+            "entry_price": price,
+            "stop_loss": sl,
+            "take_profit": tp,
+            "timing_mode": TimingMode.BAR_CLOSE,
+            "confidence": 0.82,
+            "h1_bar_ts": h1_bar_ts,
+            "reason": (
+                f"H1 20-bar Donchian {direction} breakout (close={h1_close:.2f}, "
+                f"channel={ll:.2f}-{hh:.2f}, EMA50={ema50:.2f})."
+            ),
+        }
+
+    DONCHIAN_H1_DEFAULT_MAX_DRIFT_ATR = 0.6
+
+    @classmethod
+    def _donchian_h1_max_drift_atr(cls) -> float:
+        raw = os.getenv("DONCHIAN_H1_MAX_DRIFT_ATR")
+        if raw is None or not str(raw).strip():
+            return cls.DONCHIAN_H1_DEFAULT_MAX_DRIFT_ATR
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return cls.DONCHIAN_H1_DEFAULT_MAX_DRIFT_ATR
+
+    def _mark_donchian_h1_fired(self, symbol: str, h1_bar_ts: Any) -> None:
+        if h1_bar_ts is None:
+            return
+        canon = self._ctrader_instrument_key(symbol)
+        seen = getattr(self, "_donchian_h1_fired", None)
+        if seen is None:
+            seen = {}
+            self._donchian_h1_fired = seen
+        seen[canon] = h1_bar_ts
 
     # ── Strategy 4: Slingshot (Rejection Reversal) ───────────────────────────
     def _evaluate_slingshot(self, symbol: str, features: Dict[str, Any], broker: str) -> Optional[Dict[str, Any]]:
@@ -1560,30 +1978,86 @@ class SignalCandidateEngine:
         return fallback
 
     # ── Sizing Calculator ───────────────────────────────────────────────────
-    def _calculate_size(self, symbol: str, entry_price: float, stop_loss: float, broker: str) -> Dict[str, Any]:
+    def _ctrader_risk_based_max_lots(
+        self,
+        symbol: str,
+        entry_price: float,
+        stop_distance: float,
+        risk_amount: float,
+    ) -> float:
+        """Derive lot cap from max risk USD / (stop_distance * contract_value_per_lot).
+
+        Replaces flat CTRADER_MAX_LOTS=0.20 so ETH and BTC receive comparable
+        dollar risk per R, while keeping CTRADER_HARD_MAX_LOTS (default 10.0)
+        as a hard safety ceiling.
+        """
+        hard_ceiling = float(os.getenv("CTRADER_HARD_MAX_LOTS", "10.0") or 10.0)
+        max_stop_usd = float(os.getenv("CTRADER_MAX_STOP_USD", "0") or 0.0)
+        if max_stop_usd > 0 and risk_amount > 0:
+            max_risk_usd = min(risk_amount, max_stop_usd)
+        elif max_stop_usd > 0:
+            max_risk_usd = max_stop_usd
+        else:
+            max_risk_usd = risk_amount
+        if max_risk_usd <= 0 or stop_distance <= 0:
+            return hard_ceiling
+        try:
+            units_fn = getattr(ctrader_service, "units_per_lot", None)
+            spec = ctrader_service.get_symbol_specification(symbol) or {}
+            units_val = (
+                float(units_fn(symbol))
+                if callable(units_fn)
+                else float(spec.get("lot_size") or 1.0)
+            )
+            rate_fn = getattr(ctrader_service, "quote_to_usd_rate", None)
+            raw_rate = rate_fn(symbol, entry_price) if callable(rate_fn) else 1.0
+            rate_val = (
+                float(raw_rate)
+                if isinstance(raw_rate, (int, float))
+                and not isinstance(raw_rate, bool)
+                and raw_rate > 0
+                else 1.0
+            )
+            contract_val = units_val * rate_val
+            if contract_val > 0:
+                return min(max_risk_usd / (stop_distance * contract_val), hard_ceiling)
+        except Exception:
+            pass
+        return hard_ceiling
+
+    def _calculate_size(self, symbol: str, entry_price: float, stop_loss: float, broker: str, strategy: Optional[str] = None) -> Dict[str, Any]:
         """Compute exact lot / quantity sizing from live equity and the candidate stop."""
         equity = self._resolve_equity(broker)
-        risk_pct = self.timing_config.get("default_risk_pct", 0.5)
+        override_pct = self._strategy_risk_pct_override(strategy) if broker == "ctrader" else None
+        risk_pct = override_pct if override_pct is not None else self.timing_config.get("default_risk_pct", 0.5)
         risk_amount = (equity * risk_pct) / 100.0
         stop_distance = abs(float(entry_price) - float(stop_loss or 0.0))
 
         if broker == "ctrader":
             spec = ctrader_service.get_symbol_specification(symbol)
             asset = classify_symbol(symbol)
+            raw_lots_before_min = None
+            min_lots_used = 0.01
             if asset == "crypto":
                 units = float(spec.get("lot_size") or 1.0)
                 lots = risk_amount / max(stop_distance * units, 1e-9)
+                raw_lots_before_min = lots
                 lot_cents = float(ctrader_service.lot_size_cents(symbol) or 100.0)
                 min_vol = float(ctrader_service.min_volume_cents(symbol) or 1.0)
                 step_vol = float(ctrader_service.step_volume_cents(symbol) or 1.0)
                 min_lots = (min_vol / lot_cents) if lot_cents else 0.01
+                min_lots_used = min_lots
                 step_lots = (step_vol / lot_cents) if lot_cents else min_lots
                 lots = max(min_lots, lots)
                 if step_lots > 0:
                     lots = round(round(lots / step_lots) * step_lots, 8)
-                max_lots = float(self.execution_config.get("max_ctrader_lots") or 0)
-                if max_lots > 0:
-                    lots = min(lots, max_lots)
+                risk_cap_lots = self._ctrader_risk_based_max_lots(
+                    symbol, entry_price, stop_distance, risk_amount
+                )
+                if risk_cap_lots > 0:
+                    lots = min(lots, risk_cap_lots)
+                    if step_lots > 0:
+                        lots = max(min_lots, round(int(lots / step_lots + 1e-9) * step_lots, 8))
                 stop_pips = stop_distance / max(float(spec.get("pip_size") or 1.0), 1e-9)
             else:
                 pip_size = spec.get("pip_size", 0.0001)
@@ -1594,20 +2068,49 @@ class SignalCandidateEngine:
                 pip_val_1lot = calc_1lot.get("pip_value", 10.0)
 
                 # lots = risk_amount / (stop_pips * pip_val_1lot)
-                lots = round(risk_amount / max(stop_pips * pip_val_1lot, 0.1), 2)
+                raw_lots_before_min = risk_amount / max(stop_pips * pip_val_1lot, 0.1)
+                lots = round(raw_lots_before_min, 2)
                 if asset == "metal":
                     metal_cap = float(self.execution_config.get("max_metal_lots") or 0.01)
                     lots = min(lots, metal_cap)
                 lots = max(0.01, min(lots, 10.0))
 
             calc_final = ctrader_service.calculate_pip_margin(symbol, lots, entry_price, 100.0, "USD")
+            actual_stop_usd = round(risk_amount, 2)
+            try:
+                units_fn = getattr(ctrader_service, "units_per_lot", None)
+                units_val = float(units_fn(symbol)) if callable(units_fn) else 100_000.0
+                rate_fn = getattr(ctrader_service, "quote_to_usd_rate", None)
+                raw_rate = rate_fn(symbol, entry_price) if callable(rate_fn) else 1.0
+                rate_val = float(raw_rate) if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate > 0 else 1.0
+                if isinstance(units_val, float) and units_val > 0 and stop_distance > 0:
+                    actual_stop_usd = round(lots * units_val * stop_distance * rate_val, 2)
+            except Exception:
+                actual_stop_usd = round(risk_amount, 2)
+            skip_reason = None
+            if (
+                override_pct is not None
+                and raw_lots_before_min is not None
+                and raw_lots_before_min < min_lots_used
+                and equity > 0
+            ):
+                min_vol_risk_pct = (actual_stop_usd / equity) * 100.0
+                max_min_vol_pct = float(os.getenv("STRATEGY_MIN_VOL_MAX_RISK_PCT", "0.75") or 0.75)
+                if min_vol_risk_pct > max_min_vol_pct:
+                    skip_reason = (
+                        f"MIN_VOL_RISK_CAP — {strategy} min_lots={min_lots_used} "
+                        f"risk=${actual_stop_usd:.2f} ({min_vol_risk_pct:.2f}%) > {max_min_vol_pct:.2f}%"
+                    )
             return {
                 "lots": lots,
                 "quantity": lots,
                 "stop_pips": round(stop_pips, 1),
                 "risk_usd": round(risk_amount, 2),
+                "risk_pct": round(risk_pct, 3),
+                "actual_stop_usd": actual_stop_usd,
                 "margin_required": calc_final.get("required_margin", 0.0),
                 "pip_value": calc_final.get("pip_value", 0.0),
+                "skip_reason": skip_reason,
             }
         else:
             # Size from the candidate's own stop. Tiny epsilon only to avoid divide-by-zero.
@@ -1681,6 +2184,9 @@ class SignalCandidateEngine:
                     continue
                 if broker == "ctrader" and self._ctrader_entry_cutoff(sym):
                     continue
+                if self._is_fx_session_blocked(sym, broker):
+                    logger.info(f"[{sym}] scan skip: FX/metal session blocked in UTC dead zone")
+                    continue
 
                 # Ingest bars
                 if broker == "ctrader":
@@ -1702,8 +2208,12 @@ class SignalCandidateEngine:
                 await self._attach_stop_atr(sym, broker, features)
 
                 # BAR_CLOSE strategies (e.g. SLINGSHOT) must not evaluate the forming bar.
+                # cTrader get_trendbars() already returns only closed candles;
+                # Binance klines include the currently forming candle as bars[-1].
                 closed_features = None
-                if bars and len(bars) > self.MIN_FEATURE_BARS:
+                if broker == "ctrader":
+                    closed_features = features
+                elif bars and len(bars) > self.MIN_FEATURE_BARS:
                     closed_features = self._compute_features(bars[:-1])
                     if closed_features is not None:
                         if "stop_atr" in features:
@@ -1712,12 +2222,16 @@ class SignalCandidateEngine:
                             closed_features["stop_timeframe"] = features["stop_timeframe"]
                         if "h1_trend" in features:
                             closed_features["h1_trend"] = features["h1_trend"]
+                        for _hk in ("h1_ema200", "h1_ema480", "h1_atr14", "h1_atr_pct", "h1_htf_bar_ts"):
+                            if _hk in features:
+                                closed_features[_hk] = features[_hk]
 
                 # Evaluate strategies in order of priority
                 evaluators = [
                     self._evaluate_momentum,
                     self._evaluate_fade,
                     self._evaluate_straddle,
+                    self._evaluate_donchian_h1,
                     self._evaluate_slingshot,
                 ]
 
@@ -1733,6 +2247,16 @@ class SignalCandidateEngine:
                         if strat_block:
                             logger.info(f"[{sym}] scan skip: {strat_block}")
                             continue  # next strategy may still qualify
+                        if broker == "ctrader":
+                            _htf_feats = closed_features if ev == self._evaluate_slingshot else features
+                            htf_veto = self._evaluate_htf_filter(
+                                sym,
+                                str(raw_signal.get("strategy") or ""),
+                                str(raw_signal.get("direction") or ""),
+                                _htf_feats or features,
+                            )
+                            if htf_veto:
+                                continue
                         if broker == "ctrader":
                             sl, tp = CTraderService.clamp_protective_prices(
                                 sym,
@@ -1785,7 +2309,27 @@ class SignalCandidateEngine:
                                 continue
                             raw_signal = inverted
 
-                        size_data = self._calculate_size(sym, raw_signal["entry_price"], raw_signal["stop_loss"], broker)
+                        size_data = self._calculate_size(
+                            sym,
+                            raw_signal["entry_price"],
+                            raw_signal["stop_loss"],
+                            broker,
+                            strategy=raw_signal.get("strategy"),
+                        )
+                        if (size_data or {}).get("skip_reason"):
+                            logger.info(f"[{sym}] scan skip: {size_data['skip_reason']}")
+                            continue
+                        da_mult = self._devils_advocate_size_mult(sym, raw_signal["direction"])
+                        if da_mult < 1.0 and size_data:
+                            size_data = apply_size_mult(size_data, da_mult)
+                        max_stop_usd = float(os.getenv("CTRADER_MAX_STOP_USD", "0") or 0.0)
+                        actual_stop = float((size_data or {}).get("actual_stop_usd") or 0.0)
+                        if broker == "ctrader" and max_stop_usd > 0 and actual_stop > max_stop_usd:
+                            logger.info(
+                                f"[{sym}] scan skip: STOP_RISK_CAP — actual stop ${actual_stop:.2f} "
+                                f"> max ${max_stop_usd:.2f}"
+                            )
+                            continue
                         funding_meta = None
                         if broker == "binance_futures":
                             funding_rate = await fetch_funding_rate(sym)
@@ -1874,8 +2418,11 @@ class SignalCandidateEngine:
                         if self._is_shadow_candidate(
                             str(raw_signal.get("strategy") or ""),
                             raw_signal.get("direction"),
+                            sym,
                         ):
                             self._record_shadow_signal(sym, raw_signal, now_ts)
+                            if raw_signal.get("strategy") == "DONCHIAN_H1_BREAKOUT":
+                                self._mark_donchian_h1_fired(sym, raw_signal.get("h1_bar_ts"))
                             logger.info(
                                 f"[{sym}] shadow-only candidate logged "
                                 f"({raw_signal.get('strategy')} {raw_signal.get('direction')}); "
@@ -1884,6 +2431,8 @@ class SignalCandidateEngine:
                             continue
 
                         self.candidates[candidate["id"]] = candidate
+                        if raw_signal.get("strategy") == "DONCHIAN_H1_BREAKOUT":
+                            self._mark_donchian_h1_fired(sym, raw_signal.get("h1_bar_ts"))
                         candidates_generated.append(candidate)
                         break  # 1 candidate per symbol per scan run
 
@@ -2119,7 +2668,9 @@ class SignalCandidateEngine:
                     cand["status"] = CandidateStatus.READY
                 if cand["status"] == CandidateStatus.READY:
                     if self._is_shadow_candidate(
-                        str(cand.get("strategy") or ""), cand.get("direction")
+                        str(cand.get("strategy") or ""),
+                        cand.get("direction"),
+                        cand.get("symbol"),
                     ):
                         cand["status"] = CandidateStatus.CANCELLED
                         cand["cancel_reason"] = "shadow_strategy"
@@ -2414,7 +2965,9 @@ class SignalCandidateEngine:
                 "error": block,
             }
         if self._is_shadow_candidate(
-            str(cand.get("strategy") or ""), cand.get("direction")
+            str(cand.get("strategy") or ""),
+            cand.get("direction"),
+            cand_sym,
         ):
             cand["status"] = CandidateStatus.CANCELLED
             cand["cancel_reason"] = "shadow_strategy"
@@ -2618,15 +3171,16 @@ class SignalCandidateEngine:
                     float(cand.get("entry_price") or 0),
                     float(cand.get("stop_loss") or 0),
                     "ctrader",
+                    strategy=cand.get("strategy"),
                 )
                 cand["sizing"] = live_size
                 qty = live_size["lots"]
-                max_lots = float(self.execution_config.get("max_ctrader_lots") or 0)
+                hard_max = float(os.getenv("CTRADER_HARD_MAX_LOTS", "10.0") or 10.0)
                 if classify_symbol(str(cand.get("symbol") or "")) == "metal":
                     metal_cap = float(self.execution_config.get("max_metal_lots") or 0.01)
-                    max_lots = min(max_lots or metal_cap, metal_cap)
-                if max_lots > 0:
-                    qty = min(float(qty), max_lots)
+                    hard_max = min(hard_max, metal_cap)
+                if hard_max > 0:
+                    qty = min(float(qty), hard_max)
             side = cand["direction"].upper()
             err_text = ""
 

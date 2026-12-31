@@ -343,6 +343,24 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("ℹ TREND_D1 paper sleeve disabled (TREND_D1_ENABLED=false)")
 
+    # 12. HTF filter, rolling 1/4-Kelly pause, and TSMOM_LS_VOL cTrader demo service
+    logger.info(
+        "✓ Risk/HTF/Kelly config: HTF_FILTER_ENABLED=%s (strategies=%s), KELLY_PAUSE_ENABLED=%s (window=%s, min=%s), STRATEGY_RISK_PCT_OVERRIDES=%s",
+        os.getenv("HTF_FILTER_ENABLED", "false"),
+        os.getenv("HTF_FILTER_STRATEGIES", "DONCHIAN_H1_BREAKOUT,SLINGSHOT_PULLBACK_REENTRY"),
+        os.getenv("KELLY_PAUSE_ENABLED", "false"),
+        os.getenv("KELLY_WINDOW", "30"),
+        os.getenv("KELLY_MIN_TRADES", "20"),
+        os.getenv("STRATEGY_RISK_PCT_OVERRIDES", "none"),
+    )
+    if os.getenv("TSMOM_LS_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        from backend.services.tsmom_ls_service import tsmom_ls_service
+        task = asyncio.create_task(run_supervised_task("TSMOM_LS_VOL cTrader Demo", tsmom_ls_service.run_loop))
+        background_tasks.append(task)
+        logger.info("✓ TSMOM_LS_VOL cTrader demo strategy scheduled under supervisor")
+    else:
+        logger.info("ℹ TSMOM_LS_VOL disabled (TSMOM_LS_ENABLED=false)")
+
     yield
 
 

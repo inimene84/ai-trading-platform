@@ -153,6 +153,13 @@ def clean_trading_mode_for_tests(monkeypatch):
     monkeypatch.setenv("CTRADER_LIVE_CONFIRM", "I_UNDERSTAND")
     monkeypatch.setenv("DISABLE_DRAWDOWN_IN_TESTING", "false")
     monkeypatch.setenv("TESTING_MODE", "false")
+    monkeypatch.setenv("SLINGSHOT_LIVE_ENABLED", "false")
+    monkeypatch.setenv("DONCHIAN_H1_LIVE_ENABLED", "false")
+    monkeypatch.setenv("MANDATE_ENABLED", "false")
+    monkeypatch.setenv("CTRADER_FX_BLOCK_HOURS_UTC", "")
+    monkeypatch.setenv("CTRADER_MAX_STOP_USD", "0")
+    monkeypatch.setenv("DEVILS_ADVOCATE_HIGH_RISK_DAMPEN", "false")
+    monkeypatch.setenv("BACKTEST_CTRADER_COMMISSION_PER_LOT", "0")
 
 
 @pytest.fixture(autouse=True)

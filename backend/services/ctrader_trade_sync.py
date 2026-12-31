@@ -658,7 +658,7 @@ def reconcile_ctrader_positions(
             except AttributeError:
                 pass
         closed += 1
-        if (pnl is not None and pnl < 0) or "SL" in str(close_reason).upper():
+        if pnl is not None and pnl < 0:
             try:
                 from backend.services.signal_candidate_engine import signal_candidate_engine
                 signal_candidate_engine.set_symbol_cooldown(row.symbol)

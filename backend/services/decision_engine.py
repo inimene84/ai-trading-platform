@@ -221,14 +221,18 @@ def compute_sl_tp_levels(
     signal_tp = _positive_price_level(signal_tp)
 
     if direction == "BUY":
-        sl = signal_sl if signal_sl is not None else (entry_price - (atr * config.sl_atr_mult))
+        if signal_sl is not None and signal_sl < entry_price:
+            sl = signal_sl
+        else:
+            sl = entry_price - (atr * config.sl_atr_mult)
         tp = signal_tp if signal_tp is not None else (entry_price + (atr * config.tp_atr_mult))
-        sl = min(sl, entry_price - (atr * config.sl_atr_mult))
         tp = max(tp, entry_price + (atr * config.tp_atr_mult))
     else:
-        sl = signal_sl if signal_sl is not None else (entry_price + (atr * config.sl_atr_mult))
+        if signal_sl is not None and signal_sl > entry_price:
+            sl = signal_sl
+        else:
+            sl = entry_price + (atr * config.sl_atr_mult)
         tp = signal_tp if signal_tp is not None else (entry_price - (atr * config.tp_atr_mult))
-        sl = max(sl, entry_price + (atr * config.sl_atr_mult))
         tp = min(tp, entry_price - (atr * config.tp_atr_mult))
     return sl, tp
 
