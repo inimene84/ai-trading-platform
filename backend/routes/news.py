@@ -336,19 +336,25 @@ async def get_market_sentiment():
     neutral_count   = 0
 
     try:
-        import yfinance as yf
+        import yfinance as yf  # noqa: F401
         import concurrent.futures
         loop = asyncio.get_event_loop()
 
         def _fetch_tickers():
-            tickers = yf.Tickers(" ".join(SYMBOLS))
+            from backend.services import market_data_fallback
             results = []
             for sym in SYMBOLS:
                 try:
-                    t = tickers.tickers[sym]
-                    info = t.fast_info
-                    price      = float(info.last_price or 0)
-                    prev_close = float(info.previous_close or price)
+                    # Provider fallback chain instead of yfinance fast_info,
+                    # which logs "possibly delisted" for metals futures.
+                    hist = market_data_fallback.history(sym, period="5d")
+                    if hist is None or hist.empty:
+                        continue
+                    closes = hist["Close"].dropna()
+                    if closes.empty:
+                        continue
+                    price      = float(closes.iloc[-1])
+                    prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else price
                     if prev_close == 0:
                         continue
                     pct = ((price - prev_close) / prev_close) * 100

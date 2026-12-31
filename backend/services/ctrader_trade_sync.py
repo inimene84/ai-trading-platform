@@ -510,11 +510,17 @@ def reconcile_ctrader_positions(
             if _deal_matches_row(deal, row):
                 confirmed.append(row)
         if not confirmed:
-            logger.error(
-                "cTrader returned an empty positions snapshot while DB has "
-                "%s open cTrader row(s) and no close deals; refusing bulk close",
-                len(unmatched_rows),
-            )
+            if broker is not None and not getattr(broker, "positions_reconciled", True):
+                logger.info(
+                    "cTrader initial positions snapshot still warming up (%s open DB row(s)); skipping reconcile",
+                    len(unmatched_rows),
+                )
+            else:
+                logger.error(
+                    "cTrader returned an empty positions snapshot while DB has "
+                    "%s open cTrader row(s) and no close deals; refusing bulk close",
+                    len(unmatched_rows),
+                )
             db.commit()
             return {"created": created, "updated": updated, "closed": 0}
         unmatched_rows = confirmed
@@ -658,7 +664,7 @@ def reconcile_ctrader_positions(
             except AttributeError:
                 pass
         closed += 1
-        if (pnl is not None and pnl < 0) or "SL" in str(close_reason).upper():
+        if pnl is not None and pnl < 0:
             try:
                 from backend.services.signal_candidate_engine import signal_candidate_engine
                 signal_candidate_engine.set_symbol_cooldown(row.symbol)

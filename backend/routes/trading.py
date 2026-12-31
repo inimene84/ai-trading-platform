@@ -754,13 +754,12 @@ async def update_config(payload: ConfigUpdateRequest):
 @router.get("/markets/stocks")
 async def get_stocks():
     """Fetch live data for top stocks using yfinance."""
-    import yfinance as yf
     symbols = ["SPY", "AAPL", "MSFT", "NVDA", "TSLA", "META"]
     data = []
     for sym in symbols:
         try:
-            ticker = yf.Ticker(sym)
-            hist = ticker.history(period="2d")
+            from backend.services import market_data_fallback
+            hist = market_data_fallback.history(sym, period="2d")
             if len(hist) >= 2:
                 prev_close = hist["Close"].iloc[-2]
                 current = hist["Close"].iloc[-1]
@@ -909,14 +908,14 @@ async def _fetch_mark_prices_for_symbols(symbols: set[str]) -> dict[str, float]:
 
     leftover = other - set(prices.keys())
     if leftover:
-        import yfinance as yf
 
         def _yf_closes() -> dict[str, float]:
             out: dict[str, float] = {}
             for sym in leftover:
                 try:
+                    from backend.services import market_data_fallback
                     yf_sym = _to_yfinance_symbol(sym)
-                    hist = yf.Ticker(yf_sym).history(period="5d")
+                    hist = market_data_fallback.history(yf_sym, period="5d")
                     if not hist.empty:
                         out[sym] = float(hist["Close"].iloc[-1])
                 except Exception:
@@ -1294,13 +1293,12 @@ async def run_analysis_on_demand(request: dict):
         return {"error": "AI analysis is disabled. Set AI_ANALYSIS_ENABLED=true in .env"}
 
     # Fetch bars using the trading loop's method
-    import yfinance as yf
     try:
         yf_sym = _to_yfinance_symbol(symbol)
-        ticker = yf.Ticker(yf_sym)
-        df = ticker.history(period="30d", interval="1h")
+        from backend.services import market_data_fallback
+        df = market_data_fallback.history(yf_sym, period="30d", interval="1h")
         if df.empty:
-            df = ticker.history(period="60d", interval="1d")
+            df = market_data_fallback.history(yf_sym, period="60d", interval="1d")
         if df.empty:
             return {"error": f"Could not fetch data for {symbol}"}
 

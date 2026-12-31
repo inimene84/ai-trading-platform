@@ -522,10 +522,10 @@ def _download_bars(symbol: str, days: int) -> list:
 
     Raises ImportError if yfinance is not installed.
     """
-    import yfinance as yf  # type: ignore
+    import yfinance as yf  # type: ignore  # noqa: F401
 
-    ticker = yf.Ticker(symbol)
-    df     = ticker.history(period=f"{days}d", interval="1h")
+    from backend.services import market_data_fallback
+    df     = market_data_fallback.history(symbol, period=f"{days}d", interval="1h")
     if df.empty:
         raise ValueError(f"yfinance returned no data for {symbol!r}.")
 

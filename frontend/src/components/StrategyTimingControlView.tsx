@@ -341,7 +341,12 @@ export const StrategyTimingControlView: React.FC = () => {
                               </span>
                             ) : (
                               <button
-                                onClick={() => executeCandidate(cand.id, true)}
+                                onClick={() => {
+                                  if (!isReady && !window.confirm(`Force Fire ${cand.symbol} (${cand.strategy})? This bypasses timing and risk checks.`)) {
+                                    return;
+                                  }
+                                  executeCandidate(cand.id, !isReady);
+                                }}
                                 className={cn(
                                   'px-2.5 py-1 rounded text-xs font-mono font-bold transition-all',
                                   isReady

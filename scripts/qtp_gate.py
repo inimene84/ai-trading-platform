@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cookie login gate for trading.thorai.cloud (replaces HTTP Basic Auth).
+"""Cookie login gate for trading.thorspark.cloud (replaces HTTP Basic Auth).
 
 Traefik ForwardAuth calls GET /verify with the browser Cookie.
 Public GET/POST /login and GET /logout are routed here without auth.
@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 COOKIE_NAME = "qtp_gate"
 COOKIE_TTL_SEC = 7 * 24 * 3600
 LISTEN = ("0.0.0.0", int(os.environ.get("QTP_GATE_PORT", "8089")))
-PUBLIC_HOST = os.environ.get("QTP_PUBLIC_HOST", "trading.thorai.cloud")
+PUBLIC_HOST = os.environ.get("QTP_PUBLIC_HOST", "trading.thorspark.cloud")
 CREDS_FILE = Path(os.environ.get("QTP_CREDS_FILE", "/run/secrets/qtp-ui.txt"))
 SECRET_FILE = Path(os.environ.get("QTP_GATE_SECRET_FILE", "/run/secrets/qtp-gate-secret"))
 MAX_POST = 4096
@@ -183,8 +183,11 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: bytes, headers: dict[str, str] | None = None) -> None:
         extra = headers or {}
         extra.setdefault("Cache-Control", "no-store")
-        extra.setdefault("Connection", "close")
-        self.close_connection = True
+        if (self.headers.get("Connection") or "").lower() == "close":
+            extra.setdefault("Connection", "close")
+            self.close_connection = True
+        else:
+            extra.setdefault("Connection", "keep-alive")
         self.send_response(code)
         for key, val in extra.items():
             self.send_header(key, val)
@@ -279,10 +282,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send(302, b"", {"Location": f"https://{PUBLIC_HOST}/login"})
 
 
+class GateHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+
 def main() -> None:
     Handler.secret = _read_secret()
     Handler.expected_user, Handler.expected_password = load_creds()
-    httpd = ThreadingHTTPServer(LISTEN, Handler)
+    httpd = GateHTTPServer(LISTEN, Handler)
     httpd.serve_forever()
 
 

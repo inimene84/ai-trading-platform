@@ -407,7 +407,8 @@ async def test_symbol_gate_keeps_open_blocked_leg_for_management(default_blockli
     svc.risk_config = MagicMock(symbol_blacklist=set(), min_24h_quote_volume_usdt=0)
     svc._apply_expectancy_gate = lambda c: c
     fake_db = MagicMock()
-    fake_db.query.return_value.filter.return_value.distinct.return_value.all.return_value = [("CELRUSDT",)]
+    from types import SimpleNamespace
+    fake_db.query.return_value.filter.return_value.all.return_value = [SimpleNamespace(symbol="CELRUSDT", broker="binance_futures", exchange="binance", broker_position_id=None)]
     monkeypatch.setattr(tl, "SessionLocal", lambda: fake_db)
     monkeypatch.setattr(tl.binance_futures_broker, "futures_listing_status", lambda s: True)
     out = await svc._filter_tradeable_symbols(["CELRUSDT", "AGTUSDT", "ETHUSDC"])

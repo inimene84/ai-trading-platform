@@ -166,25 +166,18 @@ class UnifiedFeedService:
     def _fetch_yf_quote(self, symbol: str, asset_class: str) -> Quote:
         """Blocking yfinance quote fetch — run via asyncio.to_thread."""
         yf_sym = _yf_symbol_for(symbol, asset_class)
-        ticker = yf.Ticker(yf_sym)
         price: Optional[float] = None
         prev_close: Optional[float] = None
         high = low = volume = None
+        source = "yfinance"
 
-        try:
-            fi = ticker.fast_info
-            price = _fi_get(fi, "last_price", "lastPrice")
-            prev_close = _fi_get(fi, "previous_close", "previousClose")
-            high = _fi_get(fi, "day_high", "dayHigh")
-            low = _fi_get(fi, "day_low", "dayLow")
-            volume = _fi_get(fi, "last_volume", "lastVolume")
-        except Exception:
-            logger.debug("UnifiedFeed: yfinance fast_info unavailable for %s", yf_sym, exc_info=True)
-
-        if price is None:
-            hist = ticker.history(period="5d", interval="1d")
-            if hist is None or hist.empty:
-                raise RuntimeError(f"no yfinance data for {yf_sym}")
+        # Provider fallback chain (cTrader / Yahoo / Polygon / ...). Yahoo's
+        # fast_info used to be tried first, but for metals futures it logs
+        # "possibly delisted" and returns no previous close.
+        from backend.services import market_data_fallback
+        hist, provider = market_data_fallback.history_with_source(yf_sym, period="5d", interval="1d")
+        if hist is not None and not hist.empty:
+            source = "yfinance" if provider == "yahoo" else (provider or "yfinance")
             last = hist.iloc[-1]
             price = float(last["Close"])
             high = float(last["High"])
@@ -192,6 +185,20 @@ class UnifiedFeedService:
             volume = float(last.get("Volume", 0) or 0)
             if len(hist) >= 2:
                 prev_close = float(hist["Close"].iloc[-2])
+
+        if price is None:
+            ticker = yf.Ticker(yf_sym)
+            try:
+                fi = ticker.fast_info
+                price = _fi_get(fi, "last_price", "lastPrice")
+                prev_close = _fi_get(fi, "previous_close", "previousClose")
+                high = _fi_get(fi, "day_high", "dayHigh")
+                low = _fi_get(fi, "day_low", "dayLow")
+                volume = _fi_get(fi, "last_volume", "lastVolume")
+            except Exception:
+                logger.debug("UnifiedFeed: yfinance fast_info unavailable for %s", yf_sym, exc_info=True)
+            if price is None:
+                raise RuntimeError(f"no market data for {yf_sym}")
 
         price = float(price)
         change_abs = (price - float(prev_close)) if prev_close else None
@@ -202,7 +209,7 @@ class UnifiedFeedService:
             high=float(high) if high is not None else None,
             low=float(low) if low is not None else None,
             volume=float(volume) if volume is not None else None,
-            source="yfinance", as_of=_utc_now_iso(), stale=False, error=None,
+            source=source, as_of=_utc_now_iso(), stale=False, error=None,
         )
 
     async def _yfinance_quote(self, symbol: str, asset_class: str) -> Quote:

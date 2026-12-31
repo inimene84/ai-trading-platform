@@ -266,3 +266,17 @@ async def update_timing_config(payload: TimingConfigPayload = Body(...)):
         "message": "Timing configuration updated successfully",
         "config": cfg,
     }
+
+
+@router.get("/mandates")
+async def get_strategy_mandates():
+    """Return Vibe-style Run Cards and risk mandate states for cTrader sleeves."""
+    from backend.services.strategy_mandate import get_mandate_run_cards
+
+    cards = get_mandate_run_cards()
+    return {
+        "status": "ok",
+        "count": len(cards),
+        "mandates": cards,
+        "timestamp": int(time.time()),
+    }

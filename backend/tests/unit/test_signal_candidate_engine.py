@@ -383,7 +383,7 @@ async def test_execute_candidate_skips_market_closed_without_blocking_queue(monk
         "id": sig_id,
         "symbol": "XAUUSD",
         "broker": "ctrader",
-        "strategy": "MACRO_EVENT_POST_REACTION",
+        "strategy": "MOMENTUM_TREND_PULSE",
         "direction": "BUY",
         "entry_price": 2500.0,
         "stop_loss": 2490.0,

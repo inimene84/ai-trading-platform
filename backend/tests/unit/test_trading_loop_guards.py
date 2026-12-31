@@ -158,7 +158,7 @@ def test_filter_symbols_blacklist_skips_new_but_keeps_open_legs():
 
     open_db = MagicMock()
     oq = MagicMock()
-    oq.filter.return_value.distinct.return_value.all.return_value = [("BADUSDT",)]
+    oq.filter.return_value.all.return_value = [SimpleNamespace(symbol=sym, broker="binance_futures", exchange="binance", broker_position_id=None) for (sym,) in [("BADUSDT",)]]
     open_db.query.return_value = oq
 
     with patch("backend.services.trading_loop.SessionLocal", return_value=open_db):
@@ -206,7 +206,7 @@ def test_filter_symbols_empty_snapshot_keeps_open_legs_only():
 
     open_db = MagicMock()
     oq = MagicMock()
-    oq.filter.return_value.distinct.return_value.all.return_value = [("ETHUSDT",)]
+    oq.filter.return_value.all.return_value = [SimpleNamespace(symbol=sym, broker="binance_futures", exchange="binance", broker_position_id=None) for (sym,) in [("ETHUSDT",)]]
     open_db.query.return_value = oq
 
     with patch("backend.services.trading_loop.SessionLocal", return_value=open_db), \
@@ -256,7 +256,7 @@ def test_filter_symbols_keeps_open_legs_without_binance_ticker():
 
     open_db = MagicMock()
     oq = MagicMock()
-    oq.filter.return_value.distinct.return_value.all.return_value = [("EURUSD",), ("ILLIQUSDT",)]
+    oq.filter.return_value.all.return_value = [SimpleNamespace(symbol=sym, broker="binance_futures", exchange="binance", broker_position_id=None) for (sym,) in [("EURUSD",), ("ILLIQUSDT",)]]
     open_db.query.return_value = oq
 
     tickers = [

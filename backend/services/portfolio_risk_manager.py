@@ -75,6 +75,7 @@ _SHADOW_STRATEGY_MARKERS = (
     "slingshot_pullback_reentry",
     "fade_overextension",
     "straddle_volatility_bracket",
+    "macro_event_post_reaction",
 )
 
 
@@ -294,12 +295,88 @@ def funding_blocks_long(side: str, funding_rate: Optional[float]) -> bool:
     return rate > funding_long_block()
 
 
-def is_shadow_strategy(strategy: str) -> bool:
+def _canonical_live_slice_symbol(symbol: Optional[str]) -> str:
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return ""
+    for quote in ("USDT", "USDC", "BUSD"):
+        if sym.endswith(quote) and len(sym) > len(quote):
+            base = sym[: -len(quote)]
+            return f"{base}USD"
+    return sym
+
+
+def _slingshot_live_slice_allowed(
+    direction: Optional[str], symbol: Optional[str]
+) -> bool:
+    enabled = (os.getenv("SLINGSHOT_LIVE_ENABLED", "false") or "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not enabled or not direction or not symbol:
+        return False
+    allowed_dirs = {
+        d.strip().upper()
+        for d in (os.getenv("SLINGSHOT_LIVE_DIRECTIONS", "BUY") or "BUY").split(",")
+        if d.strip()
+    }
+    norm_dir = "BUY" if str(direction).strip().upper() in {"BUY", "LONG"} else (
+        "SELL" if str(direction).strip().upper() in {"SELL", "SHORT"} else str(direction).strip().upper()
+    )
+    if norm_dir not in allowed_dirs:
+        return False
+    allowed_syms = {
+        _canonical_live_slice_symbol(s)
+        for s in (
+            os.getenv("SLINGSHOT_LIVE_SYMBOLS", "BTCUSD,ETHUSD,XAUUSD")
+            or ""
+        ).split(",")
+        if s.strip()
+    }
+    canon = _canonical_live_slice_symbol(symbol)
+    if canon not in allowed_syms:
+        return False
+    shadow_syms = {
+        _canonical_live_slice_symbol(s)
+        for s in (os.getenv("SLINGSHOT_SHADOW_SYMBOLS", "EURUSD") or "").split(",")
+        if s.strip()
+    }
+    if canon in shadow_syms:
+        return False
+    from backend.services.strategy_mandate import is_mandate_revoked
+
+    if is_mandate_revoked("SLINGSHOT_PULLBACK_REENTRY", broker="ctrader"):
+        return False
+    from backend.services.kelly_pause import is_kelly_paused
+
+    if is_kelly_paused("SLINGSHOT_PULLBACK_REENTRY", broker="ctrader"):
+        return False
+    return True
+
+
+def is_shadow_strategy(
+    strategy: str,
+    *,
+    direction: Optional[str] = None,
+    symbol: Optional[str] = None,
+) -> bool:
     raw = (strategy or "").strip().lower().replace(" ", "_")
     compact = raw.replace("-", "_")
+    if "slingshot_pullback_reentry" in compact and _slingshot_live_slice_allowed(
+        direction, symbol
+    ):
+        return False
     for marker in _SHADOW_STRATEGY_MARKERS:
         key = marker.replace(" ", "_").replace("-", "_")
         if key in compact:
+            return True
+    if compact:
+        from backend.services.strategy_mandate import is_mandate_revoked
+
+        if is_mandate_revoked(strategy, broker="ctrader"):
+            return True
+        from backend.services.kelly_pause import is_kelly_paused
+
+        if is_kelly_paused(strategy, broker="ctrader"):
             return True
     return False
 
@@ -550,7 +627,7 @@ def evaluate_entry(
             f"funding {float(funding_rate):+.6f} > +{funding_long_block():.4%} blocks long perp"
         )
 
-    shadow = is_shadow_strategy(strategy)
+    shadow = is_shadow_strategy(strategy, direction=side_n, symbol=symbol)
     gates["shadow_strategy"] = {
         "strategy": strategy or "",
         "shadow_only": shadow,

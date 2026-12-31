@@ -135,7 +135,6 @@ async def fetch_bars(symbol: str, timeframe: str = "1h", limit: int = 100) -> Di
         return {"symbol": sym, "asset_class": asset_class, "source": "ctrader", "data": _normalize_bars(raw)}
 
     # stocks / oil / index via yfinance
-    import yfinance as yf
 
     yf_map = {
         "USOIL": "CL=F", "UKOIL": "BZ=F", "WTI": "CL=F", "BRENT": "BZ=F",
@@ -145,8 +144,8 @@ async def fetch_bars(symbol: str, timeframe: str = "1h", limit: int = 100) -> Di
     interval = "1h" if timeframe in ("1h", "H1") else "1d" if timeframe in ("1d", "D1", "1w", "W1") else "15m"
 
     def _yf_fetch():
-        ticker = yf.Ticker(yf_sym)
-        hist = ticker.history(period="60d", interval=interval)
+        from backend.services import market_data_fallback
+        hist = market_data_fallback.history(yf_sym, period="60d", interval=interval)
         if hist is None or hist.empty:
             return []
         rows = hist.tail(limit)
