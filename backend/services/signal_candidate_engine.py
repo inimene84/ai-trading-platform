@@ -50,6 +50,13 @@ from backend.services.portfolio_risk_manager import (
 )
 
 from backend.services.entry_blocklists import ctrader_metals_enabled, entry_block_reason
+
+def _safe_log(value: object) -> str:
+    """Strip newlines to prevent log injection (CodeQL py/log-injection)."""
+    if value is None:
+        return ""
+    return str(value).replace("\n", " ").replace("\r", " ")
+
 logger = logging.getLogger(__name__)
 
 # Broker rejects that will fail identically on every retry of the same order.
@@ -1441,7 +1448,7 @@ class SignalCandidateEngine:
             finally:
                 db.close()
         except Exception as err:
-            logger.debug(f"[{symbol}] shadow signal persist skipped: {err}")
+            logger.debug(f"[{_safe_log(symbol)}] shadow signal persist skipped: {_safe_log(err)}")
 
     # ── Strategy 4: Slingshot (Rejection Reversal) ───────────────────────────
     def _evaluate_slingshot(self, symbol: str, features: Dict[str, Any], broker: str) -> Optional[Dict[str, Any]]:
@@ -1675,7 +1682,7 @@ class SignalCandidateEngine:
                 broker = broker_for_scan_symbol(sym)
                 block = entry_block_reason(broker, sym)
                 if block:
-                    logger.info(f"[{sym}] scan skip: {block}")
+                    logger.info(f"[{_safe_log(sym)}] scan skip: {_safe_log(block)}")
                     continue
                 if broker == "ctrader" and self._ctrader_venue_closed(sym):
                     continue
@@ -1731,7 +1738,7 @@ class SignalCandidateEngine:
                     if raw_signal:
                         strat_block = entry_block_reason(broker, sym, raw_signal.get("strategy"))
                         if strat_block:
-                            logger.info(f"[{sym}] scan skip: {strat_block}")
+                            logger.info(f"[{_safe_log(sym)}] scan skip: {_safe_log(strat_block)}")
                             continue  # next strategy may still qualify
                         if broker == "ctrader":
                             sl, tp = CTraderService.clamp_protective_prices(
@@ -1868,7 +1875,7 @@ class SignalCandidateEngine:
                             check_recent_executed=True,
                         )
                         if refuse:
-                            logger.info(f"[{sym}] scan skip: {refuse}")
+                            logger.info(f"[{_safe_log(sym)}] scan skip: {_safe_log(refuse)}")
                             continue
 
                         if self._is_shadow_candidate(
@@ -1877,7 +1884,7 @@ class SignalCandidateEngine:
                         ):
                             self._record_shadow_signal(sym, raw_signal, now_ts)
                             logger.info(
-                                f"[{sym}] shadow-only candidate logged "
+                                f"[{_safe_log(sym)}] shadow-only candidate logged "
                                 f"({raw_signal.get('strategy')} {raw_signal.get('direction')}); "
                                 "not queueing for live execution"
                             )
@@ -2751,7 +2758,7 @@ class SignalCandidateEngine:
                     )
             else:
                 logger.warning(
-                    f"Candidate {candidate_id} execution failed ({cand['broker']}): {msg}"
+                    f"Candidate {_safe_log(candidate_id)} execution failed ({_safe_log(cand.get('broker'))}): {_safe_log(msg)}"
                 )
                 reject_detail = f"{err_text} {msg}"
                 cool = signal_reject_cooldown_sec()
@@ -2760,7 +2767,7 @@ class SignalCandidateEngine:
                     cand["reject_cooldown_until"] = int(time.time()) + cool
                     cand["last_reject_reason"] = (err_text or msg)[:300]
                     logger.warning(
-                        f"[{cand_sym}] Candidate {candidate_id} permanent broker reject "
+                        f"[{_safe_log(cand_sym)}] Candidate {_safe_log(candidate_id)} permanent broker reject "
                         f"#{cand['reject_count']}; not retrying for {cool}s: {err_text or msg}"
                     )
 
