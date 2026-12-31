@@ -446,6 +446,7 @@ class CTraderProtocol:
                         "broker": "ctrader",
                     })
                 self._service._positions = positions
+                self._service._positions_reconciled = True
                 logger.info(f"cTrader positions reconciled: {len(positions)} open")
                 self._subscribe_spots({p["symbol_id"] for p in positions})
                 missing_specs = [
@@ -688,6 +689,7 @@ class CTraderProtocol:
         was_authenticated = self._service._authenticated
         self._service._connected = False
         self._service._authenticated = False
+        self._service._positions_reconciled = False
         self._service._protocol = None
         # Only retry after a live session drops. Retrying failed account-auth
         # stacks TCP sessions and Spotware answers CANT_ROUTE_REQUEST.
@@ -870,6 +872,7 @@ class CTraderService(BrokerService):
     def __init__(self):
         self._connected = False
         self._authenticated = False
+        self._positions_reconciled = False
         self._dry_run = True
         self._protocol: Optional[CTraderProtocol] = None
         self._reactor_thread: Optional[threading.Thread] = None
@@ -1631,6 +1634,10 @@ class CTraderService(BrokerService):
     @property
     def is_connected(self) -> bool:
         return self._connected and self._authenticated
+
+    @property
+    def positions_reconciled(self) -> bool:
+        return bool(getattr(self, "_positions_reconciled", False))
 
     @property
     def dry_run(self) -> bool:

@@ -502,6 +502,8 @@ class PaperTradingEngine:
         pnl = 0.0
         had_opposite = False
 
+        is_reduce_only = bool(order.get("reduce_only"))
+
         # 1. Close opposite position
         if pos.get(opposite_side, 0) > 0:
             had_opposite = True
@@ -512,7 +514,7 @@ class PaperTradingEngine:
                 pnl = (pos["short_cost_basis"] - fill_price) * close_qty
 
             remaining = pos[opposite_side] - close_qty
-            if remaining <= 0:
+            if remaining <= 1e-12:
                 pos[opposite_side] = 0
                 pos[f"{opposite_side}_cost_basis"] = 0.0
                 pos[f"{opposite_side}_margin_used"] = 0.0
@@ -520,8 +522,8 @@ class PaperTradingEngine:
                 pos[opposite_side] = remaining
                 # keep same cost basis for remainder
 
-            # Flip remaining qty to new position side
-            if qty > close_qty:
+            # Flip remaining qty to new position side (never for reduce_only orders)
+            if qty > close_qty and not is_reduce_only:
                 new_qty = qty - close_qty
                 old_qty = pos.get(position_side, 0)
                 total = old_qty + new_qty
@@ -530,7 +532,7 @@ class PaperTradingEngine:
                     pos[f"{position_side}_cost_basis"] = (old_cost + fill_price * new_qty) / total
                 pos[position_side] = total
 
-        if not had_opposite:
+        if not had_opposite and not is_reduce_only:
             # 2. Same-side averaging or new position
             old_qty = pos.get(position_side, 0)
             total = old_qty + qty

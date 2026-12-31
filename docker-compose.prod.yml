@@ -184,11 +184,11 @@ services:
     networks:
       - trading-net
     labels:
-      # Public dashboard: https://trading.thorai.cloud (Traefik on :443).
+      # Public dashboard: https://trading.thorspark.cloud (Traefik on :443).
       # Login/logout stay on qtp-gate; everything else is ForwardAuth'd then nginx.
       - traefik.enable=true
       - traefik.docker.network=trading-net
-      - traefik.http.routers.qtp.rule=Host(`trading.thorai.cloud`)
+      - traefik.http.routers.qtp.rule=Host(`trading.thorspark.cloud`)
       - traefik.http.routers.qtp.entrypoints=websecure
       - traefik.http.routers.qtp.tls=true
       - traefik.http.routers.qtp.tls.certresolver=letsencrypt
@@ -198,7 +198,7 @@ services:
       - traefik.http.services.qtp.loadbalancer.server.port=80
       - traefik.http.middlewares.qtp-auth.forwardauth.address=http://qtp-gate:8089/verify
       - traefik.http.middlewares.qtp-auth.forwardauth.trustForwardHeader=false
-      - "traefik.http.routers.qtp-http.rule=Host(`trading.thorai.cloud`) && !PathPrefix(`/.well-known/acme-challenge`)"
+      - "traefik.http.routers.qtp-http.rule=Host(`trading.thorspark.cloud`) && !PathPrefix(`/.well-known/acme-challenge`)"
       - traefik.http.routers.qtp-http.entrypoints=web
       - traefik.http.routers.qtp-http.middlewares=qtp-https-redirect
       - traefik.http.routers.qtp-http.service=qtp
@@ -220,7 +220,7 @@ services:
     environment:
       QTP_CREDS_FILE: /run/secrets/qtp-ui.txt
       QTP_GATE_SECRET_FILE: /run/secrets/qtp-gate-secret
-      QTP_PUBLIC_HOST: trading.thorai.cloud
+      QTP_PUBLIC_HOST: trading.thorspark.cloud
     volumes:
       - ./scripts/qtp_gate.py:/app/qtp_gate.py:ro
       - ./.secrets/qtp-ui.txt:/run/secrets/qtp-ui.txt:ro
@@ -230,7 +230,7 @@ services:
     labels:
       - traefik.enable=true
       - traefik.docker.network=trading-net
-      - "traefik.http.routers.qtp-login.rule=Host(`trading.thorai.cloud`) && (PathPrefix(`/login`) || Path(`/logout`))"
+      - "traefik.http.routers.qtp-login.rule=Host(`trading.thorspark.cloud`) && (PathPrefix(`/login`) || Path(`/logout`))"
       - traefik.http.routers.qtp-login.entrypoints=websecure
       - traefik.http.routers.qtp-login.tls=true
       - traefik.http.routers.qtp-login.tls.certresolver=letsencrypt

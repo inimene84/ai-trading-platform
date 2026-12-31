@@ -561,8 +561,13 @@ class SignalCandidateEngine:
             return True
         if key in keys:
             return True
+        cand_inst = self._ctrader_instrument_key(key[0]) if broker == "ctrader" else ""
         return any(
-            kside == key[1] and same_crypto_perp_leg(ksym, key[0])
+            kside == key[1]
+            and (
+                same_crypto_perp_leg(ksym, key[0])
+                or (broker == "ctrader" and self._ctrader_instrument_key(ksym) == cand_inst)
+            )
             for ksym, kside in keys
         )
 
@@ -1277,7 +1282,7 @@ class SignalCandidateEngine:
         else:
             try:
                 from backend.services.market_data_fallback import history_with_source
-                df, _src = await asyncio.to_thread(history_with_source, symbol, "2mo", "1h")
+                df, _src = await asyncio.to_thread(history_with_source, symbol, "6mo", "1h")
                 if df is not None and len(df) >= 485:
                     for idx, row in df.iterrows():
                         fetched.append({
@@ -1290,6 +1295,15 @@ class SignalCandidateEngine:
                         })
             except Exception as err:
                 logger.debug(f"[{symbol}] HTF fallback H1 fetch failed: {err}")
+            if len(fetched) < 485:
+                try:
+                    ct_bars = await asyncio.to_thread(
+                        ctrader_service.get_trendbars, symbol, "H1", None, None, 600
+                    )
+                    if ct_bars and len(ct_bars) >= 485:
+                        fetched = list(ct_bars)
+                except Exception as err:
+                    logger.debug(f"[{symbol}] HTF cTrader H1 fallback failed: {err}")
         if len(fetched) >= 485:
             cache[canon] = (now_m, fetched)
             return fetched
@@ -3058,11 +3072,14 @@ class SignalCandidateEngine:
                 }
             if self.execution_config.get("one_position_per_symbol"):
                 sym = str(cand.get("symbol", "")).upper()
-                if sym in self._open_ctrader_symbols():
+                open_syms = self._open_ctrader_symbols()
+                inst = self._ctrader_instrument_key(sym)
+                open_keys = {self._ctrader_instrument_key(s) for s in open_syms}
+                if sym in open_syms or inst in open_keys:
                     return {
                         "success": False,
                         "skipped": True,
-                        "error": f"Already have an open cTrader position in {sym}.",
+                        "error": f"Already have an open cTrader position in {inst} (alias of {sym}).",
                     }
             if not self._same_base_slots_available(str(cand.get("symbol") or "")):
                 base = self._symbol_base(str(cand.get("symbol") or ""))

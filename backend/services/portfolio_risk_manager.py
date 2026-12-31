@@ -75,6 +75,7 @@ _SHADOW_STRATEGY_MARKERS = (
     "slingshot_pullback_reentry",
     "fade_overextension",
     "straddle_volatility_bracket",
+    "macro_event_post_reaction",
 )
 
 

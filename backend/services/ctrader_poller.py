@@ -61,6 +61,17 @@ async def sync_ctrader_once() -> dict:
             if not connected:
                 return {"skipped": True, "reason": "not_connected"}
 
+        # Wait briefly after connect for the initial ProtoOAReconcileRes snapshot
+        # so startup does not treat an unpopulated cache as an empty live book.
+        if not getattr(ctrader_broker, "positions_reconciled", True):
+            for _ in range(20):
+                await asyncio.sleep(0.25)
+                if getattr(ctrader_broker, "positions_reconciled", True):
+                    break
+            if not getattr(ctrader_broker, "positions_reconciled", True):
+                logger.info("cTrader initial positions snapshot not yet received; skipping sync pass")
+                return {"skipped": True, "reason": "warming_up_reconcile"}
+
         loop = asyncio.get_running_loop()
         live_positions = await loop.run_in_executor(None, ctrader_broker.get_positions)
         restored = await loop.run_in_executor(None, ctrader_broker.restore_missing_stops)
