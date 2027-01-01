@@ -2798,17 +2798,38 @@ class SignalCandidateEngine:
         ready.sort(key=lambda c: float(c.get("confidence") or 0), reverse=True)
 
         if self.execution_config.get("one_position_per_symbol"):
-            open_syms = self._open_ctrader_symbols()
-            ready = [c for c in ready if str(c.get("symbol", "")).upper() not in open_syms]
-            seen: Set[str] = set()
-            unique: List[Dict[str, Any]] = []
-            for cand in ready:
-                sym = str(cand.get("symbol", "")).upper()
-                if not sym or sym in seen:
-                    continue
-                seen.add(sym)
-                unique.append(cand)
-            ready = unique
+            if self._ctrader_is_hedging():
+                open_inst_sides = self._open_ctrader_instrument_sides()
+                ready = [
+                    c for c in ready
+                    if (
+                        self._ctrader_instrument_key(str(c.get("symbol", "")).upper()),
+                        self._normalize_direction(c.get("direction")),
+                    ) not in open_inst_sides
+                ]
+                seen_pairs: Set[tuple] = set()
+                unique: List[Dict[str, Any]] = []
+                for cand in ready:
+                    sym = str(cand.get("symbol", "")).upper()
+                    cside = self._normalize_direction(cand.get("direction"))
+                    pair = (self._ctrader_instrument_key(sym), cside)
+                    if not sym or pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
+                    unique.append(cand)
+                ready = unique
+            else:
+                open_syms = self._open_ctrader_symbols()
+                ready = [c for c in ready if str(c.get("symbol", "")).upper() not in open_syms]
+                seen: Set[str] = set()
+                unique = []
+                for cand in ready:
+                    sym = str(cand.get("symbol", "")).upper()
+                    if not sym or sym in seen:
+                        continue
+                    seen.add(sym)
+                    unique.append(cand)
+                ready = unique
 
         # Direction-aware book filter: a READY that duplicates an open
         # symbol+direction on its broker must not reach the executor even
@@ -2932,22 +2953,55 @@ class SignalCandidateEngine:
             loop_id = 0
         return locks.setdefault((loop_id, key), asyncio.Lock())
 
+    @staticmethod
+    def _ctrader_is_hedging() -> bool:
+        fn = getattr(ctrader_service, "is_hedging_account", None)
+        return bool(fn()) if callable(fn) else False
+
+    def _open_ctrader_instrument_sides(self) -> Set[tuple]:
+        """Return {(instrument_key, SIDE)} for open cTrader positions."""
+        out: Set[tuple] = set()
+        try:
+            for p in (ctrader_service.get_positions() or []):
+                psym = str(p.get("symbol") or "").upper()
+                pside = self._normalize_direction(p.get("side") or p.get("direction"))
+                if psym and pside:
+                    out.add((self._ctrader_instrument_key(psym), pside))
+        except Exception:
+            pass
+        return out
+
     def _ctrader_instrument_guard(self, cand: Dict[str, Any], key: str) -> Optional[str]:
-        """Re-check, under the per-instrument lock, that no position/dispatch exists."""
+        """Re-check, under the per-instrument lock, that no position/dispatch exists.
+
+        On a confirmed HEDGED cTrader account, opposite-direction entries on the
+        same instrument are allowed; same-direction duplicates remain blocked.
+        """
+        hedging = self._ctrader_is_hedging()
+        cand_side = self._normalize_direction(cand.get("direction"))
+        dispatch_key = f"{key}:{cand_side}" if (hedging and cand_side) else key
         recent = getattr(self, "_recent_dispatch", None) or {}
         try:
             guard_sec = float(os.getenv("CTRADER_DISPATCH_GUARD_SEC", "90") or 90)
         except ValueError:
             guard_sec = 90.0
-        last = recent.get(key)
+        last = recent.get(dispatch_key)
         if last is not None and guard_sec > 0:
             age = time.monotonic() - last
             if age < guard_sec:
                 return (
-                    f"DUPLICATE_GUARD — {key} order dispatched {age:.1f}s ago; "
-                    "one position per instrument."
+                    f"DUPLICATE_GUARD — {dispatch_key} order dispatched {age:.1f}s ago; "
+                    "duplicate dispatch blocked."
                 )
         inst = key.split(":", 1)[-1]
+        if hedging and cand_side:
+            open_inst_sides = self._open_ctrader_instrument_sides()
+            if (inst, cand_side) in open_inst_sides:
+                return (
+                    f"Already have an open cTrader {cand_side} position in {inst} "
+                    f"(alias of {cand.get('symbol')})."
+                )
+            return None
         try:
             open_keys = {self._ctrader_instrument_key(s) for s in self._open_ctrader_symbols()}
         except Exception:
@@ -2995,7 +3049,15 @@ class SignalCandidateEngine:
                 if recent is None:
                     recent = {}
                     self._recent_dispatch = recent
-                recent[key] = time.monotonic()
+                cand_side = self._normalize_direction(cand.get("direction"))
+                dkey = f"{key}:{cand_side}" if (self._ctrader_is_hedging() and cand_side) else key
+                recent[dkey] = time.monotonic()
+            elif isinstance(result, dict) and not result.get("success"):
+                logger.warning(
+                    f"[{sym}] execute_candidate refused "
+                    f"(id={candidate_id} strategy={cand.get('strategy')} dir={cand.get('direction')}): "
+                    f"{result.get('error') or result.get('reason') or result}"
+                )
             return result
 
     async def _execute_candidate_impl(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
@@ -3125,15 +3187,24 @@ class SignalCandidateEngine:
                 }
             if self.execution_config.get("one_position_per_symbol"):
                 sym = str(cand.get("symbol", "")).upper()
-                open_syms = self._open_ctrader_symbols()
                 inst = self._ctrader_instrument_key(sym)
-                open_keys = {self._ctrader_instrument_key(s) for s in open_syms}
-                if sym in open_syms or inst in open_keys:
-                    return {
-                        "success": False,
-                        "skipped": True,
-                        "error": f"Already have an open cTrader position in {inst} (alias of {sym}).",
-                    }
+                cside = self._normalize_direction(cand.get("direction"))
+                if self._ctrader_is_hedging() and cside:
+                    if (inst, cside) in self._open_ctrader_instrument_sides():
+                        return {
+                            "success": False,
+                            "skipped": True,
+                            "error": f"Already have an open cTrader {cside} position in {inst} (alias of {sym}).",
+                        }
+                else:
+                    open_syms = self._open_ctrader_symbols()
+                    open_keys = {self._ctrader_instrument_key(s) for s in open_syms}
+                    if sym in open_syms or inst in open_keys:
+                        return {
+                            "success": False,
+                            "skipped": True,
+                            "error": f"Already have an open cTrader position in {inst} (alias of {sym}).",
+                        }
             if not self._same_base_slots_available(str(cand.get("symbol") or "")):
                 base = self._symbol_base(str(cand.get("symbol") or ""))
                 return {
