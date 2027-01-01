@@ -34,6 +34,7 @@ from backend.routes.ingestion import router as ingestion_router
 from backend.routes.desk import router as desk_router
 from backend.routes.trend_d1 import router as trend_d1_router
 from backend.routes.shadow import router as shadow_router
+from backend.routes.tsmom_v2 import router as tsmom_v2_router
 
 # Main API router
 api_router = APIRouter()
@@ -43,6 +44,8 @@ api_router = APIRouter()
 # BACKEND_API_PREFIX=/api (same pattern as trading) do not 404.
 api_router.include_router(health_router, tags=["health"])
 api_router.include_router(health_router, prefix="/api", tags=["health-api"])
+api_router.include_router(tsmom_v2_router, tags=["tsmom-v2"])
+api_router.include_router(tsmom_v2_router, prefix="/api", tags=["tsmom-v2-api"])
 api_router.include_router(hedge_fund_router, tags=["hedge-fund"])
 api_router.include_router(storage_router, tags=["storage"])
 api_router.include_router(flows_router, tags=["flows"])

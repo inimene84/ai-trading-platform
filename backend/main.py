@@ -369,6 +369,30 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("ℹ TSMOM_LS_VOL disabled (TSMOM_LS_ENABLED=false)")
 
+    # TSMOM v2 (V16 & V17) Binance PAPER sleeves (BINANCE_DRY_RUN=true only).
+    if os.getenv("TSMOM_V2_PAPER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from backend.services.tsmom_v2_service import tsmom_v2_service
+            task = asyncio.create_task(run_supervised_task("TSMOM_V2 Binance Paper", tsmom_v2_service.run_loop))
+            background_tasks.append(task)
+            logger.info("✓ TSMOM_V2 Binance paper service scheduled under supervisor")
+        except Exception as _tv2_err:
+            logger.warning(f"TSMOM_V2 paper service failed to schedule: {_tv2_err}")
+    else:
+        logger.info("ℹ TSMOM_V2 paper service disabled (TSMOM_V2_PAPER_ENABLED=false)")
+
+    # JM_3STATE regime filter (SHADOW / LOG ONLY — never blocks orders).
+    if os.getenv("JM_REGIME_SHADOW_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from backend.services.jm_regime_service import jm_regime_service
+            task = asyncio.create_task(run_supervised_task("JM_3STATE Regime Shadow", jm_regime_service.run_loop))
+            background_tasks.append(task)
+            logger.info("✓ JM_3STATE shadow regime service scheduled under supervisor")
+        except Exception as _jm_err:
+            logger.warning(f"JM_3STATE shadow service failed to schedule: {_jm_err}")
+    else:
+        logger.info("ℹ JM_3STATE shadow regime disabled (JM_REGIME_SHADOW_ENABLED=false)")
+
     # Shadow-only limit-pullback entry logger (phase a). Idle unless
     # SHADOW_LIMIT_PULLBACK_ENABLED=true. Never places orders.
     try:

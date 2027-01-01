@@ -45,6 +45,18 @@ from backend.services.trading_mode import (
     paper_reported_equity,
     paper_starting_balance,
 )
+def combined_15m_enabled() -> bool:
+    """Feature flag for the Binance 15m 'combined' strategy (COMBINED_15M_ENABLED).
+
+    When false, no new combined entries or pyramids open, while existing open
+    combined positions continue to be managed by their current exits until closed.
+    """
+    raw = os.getenv("COMBINED_15M_ENABLED", "true")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
 from backend.services.trading_loop_helpers import (
     EmergencyExitManager,
     BrokerPositionSyncService,
@@ -55,6 +67,7 @@ from backend.services.trading_loop_helpers import (
     remove_closed_pyramid_layer,
     trades_for_direction_cap,
     is_ctrader_trade,
+    is_tsmom_v2_trade,
     is_ctrader_symbol,
     get_recorded_partial_pnl,
 )
@@ -1772,6 +1785,13 @@ class TradingLoopService:
                 db.commit()
                 return {"signals": 0, "trades": 0}
 
+            # 3b3. COMBINED_15M_ENABLED=false — shut down new 15m combined entries
+            # while continuing to manage any existing open combined positions via exits.
+            if not combined_15m_enabled() and (getattr(self, "_strategy_name", "") or "combined") == "combined":
+                self._check_sl_tp(db, symbol, bars)
+                db.commit()
+                return {"signals": 0, "trades": 0}
+
             # 3c. New-bar gate — one evaluation per bar. Bar size follows
             # loop interval (5m/15m/1h). SL/TP still run each cycle.
             if not self._should_evaluate_bar(symbol, bars):
@@ -2460,7 +2480,7 @@ class TradingLoopService:
             .all()
         )
         for trade in trades:
-            if is_ctrader_trade(trade):
+            if is_ctrader_trade(trade) or is_tsmom_v2_trade(trade):
                 continue
 
             hit = False

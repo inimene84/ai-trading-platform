@@ -154,6 +154,16 @@ def evaluate_kelly_pause(
     min_trades = max(1, _env_int("KELLY_MIN_TRADES", 20))
     start_dt = _parse_start_utc()
 
+    if strat_key.startswith("TSMOM_V2_"):
+        return KellyPauseStatus(
+            strategy=strat_key, broker=broker_key, enabled=kelly_pause_enabled(), tracked=False,
+            paused=False, state="BYPASSED_SMOOTH_RISK",
+            reason="TSMOM_V2 uses Method C smooth risk scaling; 30-trade Kelly pause bypassed",
+            window_start_utc=start_dt.isoformat(), window_size=window,
+            min_trades=min_trades, closed_trades=0, wins=0, losses=0,
+            win_rate=None, full_kelly=None, quarter_kelly=None,
+        )
+
     if not kelly_pause_enabled() or not strat_key:
         return KellyPauseStatus(
             strategy=strat_key, broker=broker_key, enabled=False, tracked=False,
