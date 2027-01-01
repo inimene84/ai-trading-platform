@@ -42,6 +42,7 @@ def test_jesse_ml_staleness_reason_detects_expired_and_stale_candles():
 
 def test_combined_htf_gate_blocks_both_oppose_allows_disagreement_half_size_and_fail_closed_missing(monkeypatch):
     monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "true")
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE_ENABLED", "true")
     from backend.services.trading_loop import evaluate_combined_htf_trend_gate
 
     h1_up = _make_bars(100.0, 0.1, 600)
@@ -121,7 +122,7 @@ def _make_engine():
     from backend.services.decision_engine import DecisionEngine
     from backend.services.risk_config import RiskConfig
 
-    cfg = RiskConfig(min_signal_strength=0.5, enable_jesse_ml=True, kelly_zero_policy="skip")
+    cfg = RiskConfig(min_signal_strength=0.5, enable_jesse_ml=True, kelly_zero_policy="skip", use_risk_reviewer_llm=False)
     eng = DecisionEngine(cfg)
     eng.enable_kronos = False
     eng.enable_jesse_ml = True
@@ -133,6 +134,7 @@ def _make_engine():
 
 def test_htf_gate_runs_before_jesse_ml_kelly(monkeypatch):
     monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "true")
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE_ENABLED", "true")
     eng = _make_engine()
     fake_sig = SimpleNamespace(signal="BUY", confidence=0.85, reason="test", metadata={})
     fake_regime = SimpleNamespace(
@@ -162,6 +164,7 @@ def test_htf_gate_runs_before_jesse_ml_kelly(monkeypatch):
 
 def test_stale_jesse_ml_falls_back_to_strategy_confidence_while_fresh_kelly_zero_skips(monkeypatch):
     monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "true")
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE_ENABLED", "true")
     monkeypatch.setenv("AI_RISK_REVIEWER_ENABLED", "false")
     monkeypatch.setenv("ENABLE_RISK_REVIEWER", "false")
     fake_sig = SimpleNamespace(signal="BUY", confidence=0.80, reason="test", metadata={}, entry_price=50990.0, stop_loss=49500.0, take_profit=54500.0, strategy="test")

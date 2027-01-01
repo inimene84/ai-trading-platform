@@ -157,6 +157,7 @@ def clean_trading_mode_for_tests(monkeypatch):
     monkeypatch.setenv("FADE_LIVE_ENABLED", "false")
     monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "false")
     monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "false")
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE_ENABLED", "false")
     monkeypatch.setenv("DONCHIAN_H1_LIVE_ENABLED", "false")
     monkeypatch.setenv("MANDATE_ENABLED", "false")
     monkeypatch.setenv("CTRADER_FX_BLOCK_HOURS_UTC", "")
