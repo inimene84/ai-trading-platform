@@ -418,7 +418,12 @@ class CTraderProtocol:
                 self._service._leverage = trader.leverageInCents / 100 if trader.leverageInCents else 500
                 self._service._broker_name = trader.brokerName if trader.brokerName else "cTrader Broker"
                 self._service._trader_login = trader.traderLogin if trader.traderLogin else 0
-                logger.info(f"cTrader balance: {balance:.2f} | leverage 1:{self._service._leverage:.0f}")
+                _at_map = {0: "HEDGED", 1: "NETTED", 2: "SPREAD_BETTING"}
+                self._service._account_type = _at_map.get(getattr(trader, "accountType", None), None)
+                logger.info(
+                    f"cTrader balance: {balance:.2f} | leverage 1:{self._service._leverage:.0f} "
+                    f"| account_type={self._service._account_type or 'UNKNOWN'}"
+                )
 
             elif ptype == 2125:  # ProtoOAReconcileRes
                 reconcile_res = msgs.ProtoOAReconcileRes()
@@ -906,6 +911,7 @@ class CTraderService(BrokerService):
         self._leverage: float = 500.0
         self._broker_name: str = "cTrader"
         self._trader_login: int = 0
+        self._account_type: Optional[str] = None
         self._reconnect_pending = False
         self._reconnect_lock = threading.Lock()
         self._connect_lock = threading.Lock()
@@ -1641,6 +1647,10 @@ class CTraderService(BrokerService):
     @property
     def is_connected(self) -> bool:
         return self._connected and self._authenticated
+
+    def is_hedging_account(self) -> bool:
+        """True when Spotware ProtoOATraderRes confirmed accountType == HEDGED (0)."""
+        return self._account_type == "HEDGED"
 
     @property
     def positions_reconciled(self) -> bool:

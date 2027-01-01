@@ -76,6 +76,7 @@ _SHADOW_STRATEGY_MARKERS = (
     "fade_overextension",
     "straddle_volatility_bracket",
     "macro_event_post_reaction",
+    "claude_timing",
 )
 
 
@@ -353,6 +354,63 @@ def _slingshot_live_slice_allowed(
     return True
 
 
+def _fade_live_slice_allowed(
+    direction: Optional[str], symbol: Optional[str]
+) -> bool:
+    enabled = (os.getenv("FADE_LIVE_ENABLED", "false") or "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not enabled or not symbol:
+        return False
+    allowed_dirs = {
+        d.strip().upper()
+        for d in (os.getenv("FADE_LIVE_DIRECTIONS", "BUY,SELL") or "BUY,SELL").split(",")
+        if d.strip()
+    }
+    if direction:
+        norm_dir = "BUY" if str(direction).strip().upper() in {"BUY", "LONG"} else (
+            "SELL" if str(direction).strip().upper() in {"SELL", "SHORT"} else str(direction).strip().upper()
+        )
+        if norm_dir not in allowed_dirs:
+            return False
+    allowed_syms = {
+        _canonical_live_slice_symbol(s)
+        for s in (
+            os.getenv("FADE_LIVE_SYMBOLS", "BTCUSD,ETHUSD,EURUSD,XAUUSD")
+            or ""
+        ).split(",")
+        if s.strip()
+    }
+    if _canonical_live_slice_symbol(symbol) not in allowed_syms:
+        return False
+    from backend.services.strategy_mandate import is_mandate_revoked
+
+    if is_mandate_revoked("FADE_OVEREXTENSION", broker="ctrader"):
+        return False
+    from backend.services.kelly_pause import is_kelly_paused
+
+    if is_kelly_paused("FADE_OVEREXTENSION", broker="ctrader"):
+        return False
+    return True
+
+
+def _macro_event_live_allowed() -> bool:
+    enabled = (os.getenv("MACRO_EVENT_LIVE_ENABLED", "false") or "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not enabled:
+        return False
+    from backend.services.strategy_mandate import is_mandate_revoked
+
+    if is_mandate_revoked("MACRO_EVENT_POST_REACTION", broker="ctrader"):
+        return False
+    from backend.services.kelly_pause import is_kelly_paused
+
+    if is_kelly_paused("MACRO_EVENT_POST_REACTION", broker="ctrader"):
+        return False
+    return True
+
+
 def is_shadow_strategy(
     strategy: str,
     *,
@@ -364,6 +422,12 @@ def is_shadow_strategy(
     if "slingshot_pullback_reentry" in compact and _slingshot_live_slice_allowed(
         direction, symbol
     ):
+        return False
+    if "fade_overextension" in compact and _fade_live_slice_allowed(
+        direction, symbol
+    ):
+        return False
+    if "macro_event_post_reaction" in compact and _macro_event_live_allowed():
         return False
     for marker in _SHADOW_STRATEGY_MARKERS:
         key = marker.replace(" ", "_").replace("-", "_")

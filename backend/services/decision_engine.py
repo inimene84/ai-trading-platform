@@ -1,4 +1,5 @@
 import os
+import time
 import logging
 from typing import Optional, Dict, Any, List, Never, Tuple
 from dataclasses import dataclass
@@ -55,6 +56,46 @@ def default_stats_modes(venue: str) -> tuple[str, ...]:
         return ("live",) if binance_money_mode() == "live_cash" else ("paper",)
     # cTrader broker fills are recorded as live (old demo) or demo (new demo).
     return ("live", "demo")
+
+
+def jesse_max_candle_age_hours() -> float:
+    try:
+        return max(0.1, float(os.getenv("JESSE_MAX_CANDLE_AGE_HOURS", "2.0") or 2.0))
+    except (TypeError, ValueError):
+        return 2.0
+
+
+def jesse_ml_staleness_reason(ml_res: Dict[str, Any], *, now_ts: Optional[float] = None) -> Optional[str]:
+    """Return a non-empty reason if Jesse ML prediction is expired or built on stale candles."""
+    if not isinstance(ml_res, dict):
+        return None
+    if ml_res.get("model_expired") is True:
+        return "model_expired"
+    meta = ml_res.get("model_metadata")
+    if isinstance(meta, dict) and meta.get("model_expired") is True:
+        return "model_expired"
+    max_age_h = jesse_max_candle_age_hours()
+    candle_age_h = ml_res.get("candle_age_hours")
+    if candle_age_h is not None:
+        try:
+            age_val = float(candle_age_h)
+            if age_val > max_age_h:
+                return f"candles_stale ({age_val:.1f}h > {max_age_h:.1f}h)"
+        except (TypeError, ValueError):
+            pass
+    latest_ts = ml_res.get("latest_candle_ts")
+    if latest_ts is not None:
+        try:
+            ts_val = float(latest_ts)
+            if ts_val > 1e12:
+                ts_val /= 1000.0
+            cur = time.time() if now_ts is None else float(now_ts)
+            age_val = (cur - ts_val) / 3600.0
+            if age_val > max_age_h:
+                return f"candles_stale ({age_val:.1f}h > {max_age_h:.1f}h)"
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def jesse_ml_no_model_policy() -> str:
@@ -772,6 +813,21 @@ class DecisionEngine:
             self._record_eval(symbol, signal.signal, signal.confidence, "blocked by funding rate")
             return None
 
+        # 3b. Combined Higher-Timeframe Trend Gate (runs BEFORE Jesse ML / Kelly so blocks are visible)
+        if os.getenv("COMBINED_HTF_TREND_GATE", "true").strip().lower() not in ("0", "false", "no", "off"):
+            from backend.services.trading_loop import evaluate_combined_htf_trend_gate
+            _htf_block, _htf_size_mult, _htf_note = await evaluate_combined_htf_trend_gate(symbol, signal.signal)
+            self.last_evaluation["htf_gate_evaluated"] = True
+            self.last_evaluation["htf_size_multiplier"] = _htf_size_mult
+            if _htf_block:
+                logger.info(f"[{symbol}] {_htf_block}")
+                self._record_eval(symbol, signal.signal, signal.confidence, _htf_block)
+                self.last_evaluation["htf_gate_evaluated"] = True
+                return None
+            if _htf_size_mult < 1.0:
+                logger.info(f"[{symbol}] HTF trend gate: {_htf_note}")
+            setattr(signal, "htf_size_multiplier", float(_htf_size_mult))
+
         # 4. Multi-model Pre-Execution Gating (Kronos Sidecar + Heuristic Timing Guard)
         if self.enable_kronos:
             kronos_result = {}
@@ -887,7 +943,17 @@ class DecisionEngine:
                 try:
                     ml_res = await jesse_bridge.get_ml_prediction(symbol=symbol, timeframe="1h")
                     if ml_res.get("status") == "success":
-                        if promo is not None and promo.shadow:
+                        _stale_reason = jesse_ml_staleness_reason(ml_res)
+                        if _stale_reason:
+                            logger.warning(
+                                f"[{symbol}] Jesse ML stale/expired ({_stale_reason}) -> "
+                                f"skipping ML-Kelly & ML veto; falling back to strategy confidence ({signal.confidence:.2f})"
+                            )
+                            setattr(signal, "kelly_multiplier", None)
+                            setattr(signal, "kelly_win_prob", None)
+                            setattr(signal, "strategy_conf_fallback", True)
+                            self.last_evaluation["ml_stale_fallback"] = _stale_reason
+                        elif promo is not None and promo.shadow:
                             # SHADOW: load artifact, log preds, size=0 from this model.
                             log_shadow_prediction(promo, symbol, ml_res)
                             # Shadow model contributes no sizing. None (not 0.0):
@@ -1288,10 +1354,25 @@ class DecisionEngine:
                     f"(unconditional 1.0 cap; thin-book floor 0.25 when closed={closed_count})"
                 )
 
-        # Apply Kelly sizing to baseline notional for primary entries
-        if not is_pyramid and kelly_mult is not None and kelly_mult > 0:
-            trade_usdt = trade_usdt * float(kelly_mult)
-            logger.info(f"[{symbol}] Base notional scaled by Fractional Kelly ({kelly_mult:.2f}x) -> {trade_usdt:.2f} USDT")
+        htf_mult = float(getattr(signal, "htf_size_multiplier", 1.0) or 1.0)
+        conf_fallback_mult = 1.0
+        if getattr(signal, "strategy_conf_fallback", False):
+            conf_fallback_mult = max(0.25, min(1.0, float(getattr(signal, "confidence", 0.5) or 0.5)))
+            logger.info(
+                f"[{symbol}] Stale-ML fallback sizing from strategy confidence: "
+                f"mult={conf_fallback_mult:.2f}x"
+            )
+
+        # Apply Kelly (or stale-ML confidence fallback) and HTF disagreement sizing to primary entries
+        if not is_pyramid:
+            if kelly_mult is not None and kelly_mult > 0:
+                trade_usdt = trade_usdt * float(kelly_mult)
+                logger.info(f"[{symbol}] Base notional scaled by Fractional Kelly ({kelly_mult:.2f}x) -> {trade_usdt:.2f} USDT")
+            elif conf_fallback_mult < 1.0:
+                trade_usdt = trade_usdt * conf_fallback_mult
+            if 0.0 < htf_mult < 1.0:
+                trade_usdt = trade_usdt * htf_mult
+                logger.info(f"[{symbol}] Base notional scaled by HTF disagreement ({htf_mult:.2f}x) -> {trade_usdt:.2f} USDT")
 
         notional = trade_usdt
         if kelly_min_size:
@@ -1300,7 +1381,14 @@ class DecisionEngine:
                 and self.account_equity > 0 and sl and entry_price > 0):
             per_unit_risk = abs(entry_price - sl)
             if per_unit_risk > 0:
-                k_factor = float(kelly_mult) if (kelly_mult is not None and kelly_mult > 0) else 1.0
+                if kelly_mult is not None and kelly_mult > 0:
+                    k_factor = float(kelly_mult)
+                elif getattr(signal, "strategy_conf_fallback", False):
+                    k_factor = conf_fallback_mult
+                else:
+                    k_factor = 1.0
+                if 0.0 < htf_mult < 1.0:
+                    k_factor *= htf_mult
                 risk_amount = self.account_equity * (self.config.risk_per_trade_pct * k_factor)
                 qty_by_risk = risk_amount / per_unit_risk
                 notional = max(trade_usdt, qty_by_risk * entry_price)

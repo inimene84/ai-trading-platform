@@ -595,13 +595,27 @@ class TSMOMLSService:
                 continue
 
             if live_pos_list and _truthy(os.getenv("CTRADER_ONE_POSITION_PER_SYMBOL"), True):
+                from backend.services.ctrader_service import ctrader_service as _ct_svc
+                _is_hedging = bool(getattr(_ct_svc, "is_hedging_account", lambda: False)())
+                if _is_hedging:
+                    _blocking = [
+                        p for p in live_pos_list
+                        if str(p.get("side") or p.get("direction") or "").upper() == direction.upper()
+                    ]
+                else:
+                    _blocking = live_pos_list
+                if _blocking:
+                    logger.info(
+                        "[%s] TSMOM_LS_VOL skip %s: cTrader %s position is already open on %s (duplicate guard; hedging=%s)",
+                        sym, direction, direction if _is_hedging else "any", ck, _is_hedging,
+                    )
+                    item["action"] = "skip_duplicate"
+                    results.append(item)
+                    continue
                 logger.info(
-                    "[%s] TSMOM_LS_VOL skip %s: another cTrader position is already open on %s (duplicate guard)",
+                    "[%s] TSMOM_LS_VOL allowing opposite-direction %s on hedged cTrader account (%s has opposite open pos)",
                     sym, direction, ck,
                 )
-                item["action"] = "skip_duplicate"
-                results.append(item)
-                continue
 
             if shadow_reason:
                 logger.info(

@@ -8,7 +8,7 @@ import os
 import time
 import structlog
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict
+from typing import Any, Optional, Dict
 
 from dotenv import load_dotenv
 
@@ -109,6 +109,118 @@ def negative_expectancy_symbols(rows: list[tuple], min_trades: int) -> set[str]:
         if n >= min_trades and pnl_sum < 0:
             blocked.add(str(symbol).upper())
     return blocked
+
+
+_COMBINED_HTF_CACHE: Dict[tuple, Any] = {}
+
+
+async def evaluate_combined_htf_trend_gate(
+    symbol: str,
+    direction: str,
+    *,
+    cache: Optional[Dict[tuple, Any]] = None,
+) -> tuple[Optional[str], float, str]:
+    """Higher-timeframe trend gate for the combined strategy (H1 EMA200/480 + D1 EMA50/200).
+
+    Returns (block_reason, size_multiplier, note):
+    - Missing H1 or D1 data -> fail-closed block (size_multiplier=0.0).
+    - Both H1 and D1 oppose direction -> block (size_multiplier=0.0).
+    - H1 and D1 disagree (one opposes, one aligns) -> allow at 0.5x size.
+    - Neither opposes -> allow at 1.0x size.
+    """
+    if (os.getenv("COMBINED_HTF_TREND_GATE_ENABLED", "true") or "true").strip().lower() not in {
+        "1", "true", "yes", "on",
+    }:
+        return None, 1.0, "disabled"
+    side = (direction or "").strip().upper()
+    if side not in {"BUY", "SELL"}:
+        return None, 1.0, "non_directional"
+
+    from backend.services.binance_market_data import binance_market_data
+    from backend.services.signal_candidate_engine import SignalCandidateEngine
+
+    store = cache if cache is not None else _COMBINED_HTF_CACHE
+    sym_u = str(symbol or "").upper()
+    now_m = time.monotonic()
+
+    h1_key = ("1h", sym_u)
+    h1_hit = store.get(h1_key)
+    if h1_hit and (now_m - h1_hit[0]) < 300.0:
+        h1_ind = h1_hit[1]
+    else:
+        h1_ind = None
+        try:
+            h1_bars = await binance_market_data.get_klines(sym_u, interval="1h", limit=600)
+            h1_ind = SignalCandidateEngine._compute_htf_indicators(h1_bars or [])
+            if h1_ind:
+                store[h1_key] = (now_m, h1_ind)
+        except Exception as err:
+            logger.warning(f"[{sym_u}] combined HTF H1 fetch failed: {err}")
+
+    d1_key = ("1d", sym_u)
+    d1_hit = store.get(d1_key)
+    if d1_hit and (now_m - d1_hit[0]) < 900.0:
+        d1_ind = d1_hit[1]
+    else:
+        d1_ind = None
+        try:
+            d1_bars = await binance_market_data.get_klines(sym_u, interval="1d", limit=250)
+            closed_d1 = (d1_bars or [])[:-1] if d1_bars and len(d1_bars) > 201 else (d1_bars or [])
+            closes = [float(b["close"]) for b in closed_d1 if b.get("close") is not None]
+            if len(closes) >= 200:
+                def _ema(vals, span):
+                    k = 2.0 / (span + 1.0)
+                    e = sum(vals[:span]) / span
+                    for v in vals[span:]:
+                        e = v * k + e * (1.0 - k)
+                    return e
+                d1_ind = {
+                    "close": closes[-1],
+                    "ema50": _ema(closes, 50),
+                    "ema200": _ema(closes, 200),
+                }
+                store[d1_key] = (now_m, d1_ind)
+        except Exception as err:
+            logger.warning(f"[{sym_u}] combined HTF D1 fetch failed: {err}")
+
+    if not h1_ind or not d1_ind:
+        missing = "H1+D1" if (not h1_ind and not d1_ind) else ("H1" if not h1_ind else "D1")
+        return (
+            f"HTF trend gate: {side} blocked (missing {missing} data — fail-closed)",
+            0.0,
+            f"missing_{missing.lower()}",
+        )
+
+    ema200 = float(h1_ind["h1_ema200"])
+    ema480 = float(h1_ind["h1_ema480"])
+    c, e50, e200 = float(d1_ind["close"]), float(d1_ind["ema50"]), float(d1_ind["ema200"])
+
+    if side == "BUY":
+        h1_opposes = not (ema200 > ema480)
+        d1_opposes = (c < e50 and e50 < e200)
+    else:
+        h1_opposes = not (ema200 < ema480)
+        d1_opposes = (c > e50 and e50 > e200)
+
+    if h1_opposes and d1_opposes:
+        return (
+            f"HTF trend gate: {side} blocked (both H1 and D1 oppose; "
+            f"H1 EMA200={ema200:.2f} vs EMA480={ema480:.2f}; "
+            f"D1 close={c:.2f}, EMA50={e50:.2f}, EMA200={e200:.2f})",
+            0.0,
+            "both_oppose",
+        )
+    if h1_opposes or d1_opposes:
+        opp = "H1" if h1_opposes else "D1"
+        aln = "D1" if h1_opposes else "H1"
+        return (
+            None,
+            0.5,
+            f"HTF disagreement ({opp} opposes, {aln} aligns; "
+            f"H1 EMA200={ema200:.2f} vs EMA480={ema480:.2f}; "
+            f"D1 close={c:.2f}, EMA50={e50:.2f}, EMA200={e200:.2f}) -> 0.5x size",
+        )
+    return None, 1.0, "aligned"
 
 
 class TradingLoopService:
@@ -562,10 +674,14 @@ class TradingLoopService:
         self, symbol: str, direction: str
     ) -> Optional[str]:
         """Higher-timeframe trend gate for the combined strategy (H1 EMA200/480 + D1 EMA50/200)."""
-        if (os.getenv("COMBINED_HTF_TREND_GATE_ENABLED", "true") or "true").strip().lower() not in {
-            "1", "true", "yes", "on",
-        }:
-            return None
+        cache = getattr(self, "_combined_htf_cache", None)
+        if cache is None:
+            cache = {}
+            self._combined_htf_cache = cache
+        block_reason, _mult, _note = await evaluate_combined_htf_trend_gate(
+            symbol, direction, cache=cache
+        )
+        return block_reason
         side = (direction or "").strip().upper()
         if side not in {"BUY", "SELL"}:
             return None
@@ -828,10 +944,7 @@ class TradingLoopService:
         doesn't immediately re-enter a symbol that just stopped out."""
         db = SessionLocal()
         try:
-            window_min = max(
-                getattr(self.risk_config, "sl_cooldown_minutes", 30),
-                getattr(self.risk_config, "opinion_close_cooldown_min", 30),
-            )
+            window_min = getattr(self.risk_config, "sl_cooldown_minutes", 30)
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=window_min)
             recent = db.query(Trade).filter(
                 Trade.status == "closed", Trade.closed_at.isnot(None)
@@ -841,6 +954,10 @@ class TradingLoopService:
                 closed = t.closed_at
                 if closed and closed.tzinfo is None:
                     closed = closed.replace(tzinfo=timezone.utc)
+                pnl = getattr(t, "pnl", None)
+                # Only losing closes start an SL cooldown; winners/unknown PnL do not.
+                if pnl is None or float(pnl) >= 0:
+                    continue
                 if closed and closed >= cutoff and t.symbol not in self._sl_cooldown:
                     self._sl_cooldown[t.symbol] = closed
                     restored += 1
@@ -1633,7 +1750,7 @@ class TradingLoopService:
             cooldown_active = False
             if symbol in self._sl_cooldown:
                 elapsed = (datetime.now(timezone.utc) - self._sl_cooldown[symbol]).total_seconds() / 60
-                if elapsed < getattr(self.risk_config, "opinion_close_cooldown_min", 30):
+                if elapsed < getattr(self.risk_config, "sl_cooldown_minutes", 30):
                     cooldown_active = True
                 else:
                     del self._sl_cooldown[symbol]
@@ -1724,13 +1841,15 @@ class TradingLoopService:
             # Keep decision metadata for signal persist even if the order fails.
             decision_snapshot = decision
 
-            if decision and not is_flatten_action(decision.action):
+            if decision and not is_flatten_action(decision.action) and not ev.get("htf_gate_evaluated"):
                 _htf_block = await self._evaluate_combined_htf_trend_gate(symbol, decision.action)
                 if _htf_block:
                     logger.info(f"  [ {symbol} ] {_htf_block}")
                     signal_status = "skipped"
                     signal_reason = _htf_block
                     decision = None
+            elif not decision and signal_reason and signal_reason != "no strategy signal":
+                logger.info(f"  [ {symbol} ] Entry blocked ({signal_status}): {signal_reason}")
 
             if decision:
                 _signals = 1
@@ -1915,6 +2034,37 @@ class TradingLoopService:
                                 symbol,
                                 prm_reason,
                             )
+                            try:
+                                _strat = getattr(self, "_strategy_name", "") or "combined"
+                                _act = getattr(decision, "action", "")
+                                from backend.services.portfolio_risk_manager import is_shadow_strategy as _is_sh
+                                if "SHADOW_ONLY" in (prm_reason or "") or _is_sh(_strat, direction=_act, symbol=symbol):
+                                    from backend.services.shadow_strategy_tracker import record_shadow_strategy_candidate
+                                    _ep = float(getattr(decision, "entry_price", 0.0) or 0.0)
+                                    _sl = getattr(decision, "stop_loss", None)
+                                    _tp = getattr(decision, "take_profit", None)
+                                    _qty = getattr(decision, "quantity", None)
+                                    _risk_usd = (
+                                        abs(_ep - float(_sl)) * float(_qty)
+                                        if _ep > 0 and _sl and _qty
+                                        else None
+                                    )
+                                    record_shadow_strategy_candidate(
+                                        symbol=symbol,
+                                        strategy=_strat,
+                                        direction=_act,
+                                        entry_price=_ep,
+                                        stop_loss=float(_sl) if _sl else None,
+                                        take_profit=float(_tp) if _tp else None,
+                                        broker="binance_futures",
+                                        size=float(_qty) if _qty is not None else None,
+                                        risk_usd=round(_risk_usd, 4) if _risk_usd else None,
+                                        confidence=float(getattr(decision, "confidence", 0.0) or 0.0),
+                                        reason=f"PRM {prm_reason}",
+                                        source="binance_loop",
+                                    )
+                            except Exception as _sst_err:
+                                logger.debug(f"shadow_strategy_trades binance record skipped: {_sst_err}")
                             signal_status = "rejected"
                             signal_reason = f"{signal_reason} | PRM {prm_reason}"
                             decision = None

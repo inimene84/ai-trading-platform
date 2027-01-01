@@ -75,7 +75,8 @@ def test_macro_event_post_reaction_is_shadow_only():
     assert is_shadow_strategy("macro_event_post_reaction") is True
 
 
-def test_combined_htf_trend_gate_blocks_buy_in_downtrend():
+def test_combined_htf_trend_gate_blocks_buy_in_downtrend(monkeypatch):
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE_ENABLED", "true")
     from backend.services.trading_loop import TradingLoopService
 
     svc = TradingLoopService()

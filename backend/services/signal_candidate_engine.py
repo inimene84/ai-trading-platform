@@ -594,13 +594,13 @@ class SignalCandidateEngine:
         )
 
     def _executed_twin_closed_in_profit(self, cand: Dict[str, Any]) -> bool:
-        """True if an EXECUTED candidate's corresponding trade closed with pnl > 0."""
+        """True if an EXECUTED candidate's corresponding trade closed with pnl >= 0 (profit or break-even)."""
         raw_pnl = cand.get("closed_pnl")
         if raw_pnl is None:
             raw_pnl = cand.get("pnl")
         if raw_pnl is not None:
             try:
-                return float(raw_pnl) > 0.0
+                return float(raw_pnl) >= 0.0
             except (TypeError, ValueError):
                 pass
         order_id = (cand.get("execution_result") or {}).get("order_id")
@@ -622,7 +622,7 @@ class SignalCandidateEngine:
                 row is not None
                 and str(row.status or "").lower() == "closed"
                 and row.pnl is not None
-                and float(row.pnl) > 0.0
+                and float(row.pnl) >= 0.0
             ):
                 return True
         except Exception:
@@ -649,7 +649,7 @@ class SignalCandidateEngine:
         Missing timestamps fail closed — a filled twin with no clock must not
         be treated as stale enough to re-arm. When match_strategy is False,
         any strategy on the same symbol+direction counts (stops cross-strategy
-        re-arm after a fill). A twin that already closed in profit (pnl > 0)
+        re-arm after a fill). A twin that already closed in profit or break-even (pnl >= 0)
         does not block same-direction re-arm.
         """
         now = int(now_ts if now_ts is not None else time.time())
@@ -1732,10 +1732,42 @@ class SignalCandidateEngine:
             pass
         return 1.0
 
-    def _record_shadow_signal(self, symbol: str, raw_signal: Dict[str, Any], now_ts: int) -> None:
-        """Persist a shadow-only candidate to TradingSignal so shadow_tracker scores it."""
+    def _record_shadow_signal(
+        self,
+        symbol: str,
+        raw_signal: Dict[str, Any],
+        now_ts: int,
+        *,
+        broker: Optional[str] = None,
+        size_data: Optional[Dict[str, Any]] = None,
+        source: str = "live_scan",
+    ) -> None:
+        """Persist a shadow-only candidate to shadow_strategy_trades and TradingSignal."""
         strat = str(raw_signal.get("strategy") or "")
         direction = str(raw_signal.get("direction") or "").upper()
+        try:
+            from backend.services.shadow_strategy_tracker import record_shadow_strategy_candidate
+            sd = size_data or {}
+            _size = sd.get("lots") if sd.get("lots") is not None else sd.get("quantity")
+            _risk = sd.get("actual_stop_usd") if sd.get("actual_stop_usd") is not None else sd.get("risk_usd")
+            record_shadow_strategy_candidate(
+                symbol=symbol,
+                strategy=strat,
+                direction=direction,
+                entry_price=raw_signal.get("entry_price"),
+                stop_loss=raw_signal.get("stop_loss"),
+                take_profit=raw_signal.get("take_profit"),
+                broker=broker,
+                signal_time=datetime.fromtimestamp(int(now_ts), tz=timezone.utc),
+                bar_ts=raw_signal.get("h1_bar_ts") or raw_signal.get("bar_ts"),
+                size=float(_size) if _size is not None else None,
+                risk_usd=float(_risk) if _risk is not None else None,
+                confidence=float(raw_signal.get("confidence") or 0.0),
+                reason=str(raw_signal.get("reason") or ""),
+                source=source,
+            )
+        except Exception as _sst_err:
+            logger.debug(f"[{symbol}] shadow_strategy_trades persist skipped: {_sst_err}")
         canon_sym = self._ctrader_instrument_key(symbol)
         key = (canon_sym, strat.upper(), direction)
         cache = getattr(self, "_shadow_logged_until", None)
@@ -2002,10 +2034,10 @@ class SignalCandidateEngine:
         """Derive lot cap from max risk USD / (stop_distance * contract_value_per_lot).
 
         Replaces flat CTRADER_MAX_LOTS=0.20 so ETH and BTC receive comparable
-        dollar risk per R, while keeping CTRADER_HARD_MAX_LOTS (default 10.0)
+        dollar risk per R, while keeping CTRADER_HARD_MAX_LOTS (default 1.0)
         as a hard safety ceiling.
         """
-        hard_ceiling = float(os.getenv("CTRADER_HARD_MAX_LOTS", "10.0") or 10.0)
+        hard_ceiling = float(os.getenv("CTRADER_HARD_MAX_LOTS", "1.0") or 10.0)
         max_stop_usd = float(os.getenv("CTRADER_MAX_STOP_USD", "0") or 0.0)
         if max_stop_usd > 0 and risk_amount > 0:
             max_risk_usd = min(risk_amount, max_stop_usd)
@@ -2417,6 +2449,28 @@ class SignalCandidateEngine:
                         # Binance one-per-symbol / max-positions. No await
                         # between check and insert so concurrent scans cannot
                         # interleave here.
+                        if self._is_shadow_candidate(
+                            str(raw_signal.get("strategy") or ""),
+                            raw_signal.get("direction"),
+                            sym,
+                        ):
+                            self._record_shadow_signal(
+                                sym,
+                                raw_signal,
+                                now_ts,
+                                broker=broker,
+                                size_data=size_data,
+                                source="live_scan",
+                            )
+                            if raw_signal.get("strategy") == "DONCHIAN_H1_BREAKOUT":
+                                self._mark_donchian_h1_fired(sym, raw_signal.get("h1_bar_ts"))
+                            logger.info(
+                                f"[{sym}] shadow-only candidate logged "
+                                f"({raw_signal.get('strategy')} {raw_signal.get('direction')}); "
+                                "not queueing for live execution"
+                            )
+                            continue
+
                         refuse = self._refuse_new_candidate_reason(
                             symbol=sym,
                             broker=broker,
@@ -2427,21 +2481,6 @@ class SignalCandidateEngine:
                         )
                         if refuse:
                             logger.info(f"[{sym}] scan skip: {refuse}")
-                            continue
-
-                        if self._is_shadow_candidate(
-                            str(raw_signal.get("strategy") or ""),
-                            raw_signal.get("direction"),
-                            sym,
-                        ):
-                            self._record_shadow_signal(sym, raw_signal, now_ts)
-                            if raw_signal.get("strategy") == "DONCHIAN_H1_BREAKOUT":
-                                self._mark_donchian_h1_fired(sym, raw_signal.get("h1_bar_ts"))
-                            logger.info(
-                                f"[{sym}] shadow-only candidate logged "
-                                f"({raw_signal.get('strategy')} {raw_signal.get('direction')}); "
-                                "not queueing for live execution"
-                            )
                             continue
 
                         self.candidates[candidate["id"]] = candidate
@@ -2634,6 +2673,20 @@ class SignalCandidateEngine:
                     "latest_exec_at": latest_exec,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
+                if self._is_shadow_candidate("MACRO_EVENT_POST_REACTION", direction, matched_sym):
+                    self._record_shadow_signal(
+                        matched_sym,
+                        {**raw_macro, "strategy": "MACRO_EVENT_POST_REACTION", "confidence": 0.85},
+                        now_ts,
+                        broker="ctrader",
+                        size_data=size_data,
+                        source="news_scan",
+                    )
+                    logger.info(
+                        f"[{matched_sym}] shadow-only macro candidate logged "
+                        f"(MACRO_EVENT_POST_REACTION {direction}); not queueing for live execution"
+                    )
+                    continue
                 refuse = self._refuse_new_candidate_reason(
                     symbol=matched_sym,
                     broker="ctrader",
@@ -2745,17 +2798,38 @@ class SignalCandidateEngine:
         ready.sort(key=lambda c: float(c.get("confidence") or 0), reverse=True)
 
         if self.execution_config.get("one_position_per_symbol"):
-            open_syms = self._open_ctrader_symbols()
-            ready = [c for c in ready if str(c.get("symbol", "")).upper() not in open_syms]
-            seen: Set[str] = set()
-            unique: List[Dict[str, Any]] = []
-            for cand in ready:
-                sym = str(cand.get("symbol", "")).upper()
-                if not sym or sym in seen:
-                    continue
-                seen.add(sym)
-                unique.append(cand)
-            ready = unique
+            if self._ctrader_is_hedging():
+                open_inst_sides = self._open_ctrader_instrument_sides()
+                ready = [
+                    c for c in ready
+                    if (
+                        self._ctrader_instrument_key(str(c.get("symbol", "")).upper()),
+                        self._normalize_direction(c.get("direction")),
+                    ) not in open_inst_sides
+                ]
+                seen_pairs: Set[tuple] = set()
+                unique: List[Dict[str, Any]] = []
+                for cand in ready:
+                    sym = str(cand.get("symbol", "")).upper()
+                    cside = self._normalize_direction(cand.get("direction"))
+                    pair = (self._ctrader_instrument_key(sym), cside)
+                    if not sym or pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
+                    unique.append(cand)
+                ready = unique
+            else:
+                open_syms = self._open_ctrader_symbols()
+                ready = [c for c in ready if str(c.get("symbol", "")).upper() not in open_syms]
+                seen: Set[str] = set()
+                unique = []
+                for cand in ready:
+                    sym = str(cand.get("symbol", "")).upper()
+                    if not sym or sym in seen:
+                        continue
+                    seen.add(sym)
+                    unique.append(cand)
+                ready = unique
 
         # Direction-aware book filter: a READY that duplicates an open
         # symbol+direction on its broker must not reach the executor even
@@ -2879,22 +2953,55 @@ class SignalCandidateEngine:
             loop_id = 0
         return locks.setdefault((loop_id, key), asyncio.Lock())
 
+    @staticmethod
+    def _ctrader_is_hedging() -> bool:
+        fn = getattr(ctrader_service, "is_hedging_account", None)
+        return bool(fn()) if callable(fn) else False
+
+    def _open_ctrader_instrument_sides(self) -> Set[tuple]:
+        """Return {(instrument_key, SIDE)} for open cTrader positions."""
+        out: Set[tuple] = set()
+        try:
+            for p in (ctrader_service.get_positions() or []):
+                psym = str(p.get("symbol") or "").upper()
+                pside = self._normalize_direction(p.get("side") or p.get("direction"))
+                if psym and pside:
+                    out.add((self._ctrader_instrument_key(psym), pside))
+        except Exception:
+            pass
+        return out
+
     def _ctrader_instrument_guard(self, cand: Dict[str, Any], key: str) -> Optional[str]:
-        """Re-check, under the per-instrument lock, that no position/dispatch exists."""
+        """Re-check, under the per-instrument lock, that no position/dispatch exists.
+
+        On a confirmed HEDGED cTrader account, opposite-direction entries on the
+        same instrument are allowed; same-direction duplicates remain blocked.
+        """
+        hedging = self._ctrader_is_hedging()
+        cand_side = self._normalize_direction(cand.get("direction"))
+        dispatch_key = f"{key}:{cand_side}" if (hedging and cand_side) else key
         recent = getattr(self, "_recent_dispatch", None) or {}
         try:
             guard_sec = float(os.getenv("CTRADER_DISPATCH_GUARD_SEC", "90") or 90)
         except ValueError:
             guard_sec = 90.0
-        last = recent.get(key)
+        last = recent.get(dispatch_key)
         if last is not None and guard_sec > 0:
             age = time.monotonic() - last
             if age < guard_sec:
                 return (
-                    f"DUPLICATE_GUARD — {key} order dispatched {age:.1f}s ago; "
-                    "one position per instrument."
+                    f"DUPLICATE_GUARD — {dispatch_key} order dispatched {age:.1f}s ago; "
+                    "duplicate dispatch blocked."
                 )
         inst = key.split(":", 1)[-1]
+        if hedging and cand_side:
+            open_inst_sides = self._open_ctrader_instrument_sides()
+            if (inst, cand_side) in open_inst_sides:
+                return (
+                    f"Already have an open cTrader {cand_side} position in {inst} "
+                    f"(alias of {cand.get('symbol')})."
+                )
+            return None
         try:
             open_keys = {self._ctrader_instrument_key(s) for s in self._open_ctrader_symbols()}
         except Exception:
@@ -2942,7 +3049,15 @@ class SignalCandidateEngine:
                 if recent is None:
                     recent = {}
                     self._recent_dispatch = recent
-                recent[key] = time.monotonic()
+                cand_side = self._normalize_direction(cand.get("direction"))
+                dkey = f"{key}:{cand_side}" if (self._ctrader_is_hedging() and cand_side) else key
+                recent[dkey] = time.monotonic()
+            elif isinstance(result, dict) and not result.get("success"):
+                logger.warning(
+                    f"[{sym}] execute_candidate refused "
+                    f"(id={candidate_id} strategy={cand.get('strategy')} dir={cand.get('direction')}): "
+                    f"{result.get('error') or result.get('reason') or result}"
+                )
             return result
 
     async def _execute_candidate_impl(self, candidate_id: str, force: bool = False) -> Dict[str, Any]:
@@ -3072,15 +3187,24 @@ class SignalCandidateEngine:
                 }
             if self.execution_config.get("one_position_per_symbol"):
                 sym = str(cand.get("symbol", "")).upper()
-                open_syms = self._open_ctrader_symbols()
                 inst = self._ctrader_instrument_key(sym)
-                open_keys = {self._ctrader_instrument_key(s) for s in open_syms}
-                if sym in open_syms or inst in open_keys:
-                    return {
-                        "success": False,
-                        "skipped": True,
-                        "error": f"Already have an open cTrader position in {inst} (alias of {sym}).",
-                    }
+                cside = self._normalize_direction(cand.get("direction"))
+                if self._ctrader_is_hedging() and cside:
+                    if (inst, cside) in self._open_ctrader_instrument_sides():
+                        return {
+                            "success": False,
+                            "skipped": True,
+                            "error": f"Already have an open cTrader {cside} position in {inst} (alias of {sym}).",
+                        }
+                else:
+                    open_syms = self._open_ctrader_symbols()
+                    open_keys = {self._ctrader_instrument_key(s) for s in open_syms}
+                    if sym in open_syms or inst in open_keys:
+                        return {
+                            "success": False,
+                            "skipped": True,
+                            "error": f"Already have an open cTrader position in {inst} (alias of {sym}).",
+                        }
             if not self._same_base_slots_available(str(cand.get("symbol") or "")):
                 base = self._symbol_base(str(cand.get("symbol") or ""))
                 return {
@@ -3192,7 +3316,7 @@ class SignalCandidateEngine:
                 )
                 cand["sizing"] = live_size
                 qty = live_size["lots"]
-                hard_max = float(os.getenv("CTRADER_HARD_MAX_LOTS", "10.0") or 10.0)
+                hard_max = float(os.getenv("CTRADER_HARD_MAX_LOTS", "1.0") or 10.0)
                 if classify_symbol(str(cand.get("symbol") or "")) == "metal":
                     metal_cap = float(self.execution_config.get("max_metal_lots") or 0.01)
                     hard_max = min(hard_max, metal_cap)
