@@ -814,18 +814,19 @@ class DecisionEngine:
             return None
 
         # 3b. Combined Higher-Timeframe Trend Gate (runs BEFORE Jesse ML / Kelly so blocks are visible)
-        from backend.services.trading_loop import evaluate_combined_htf_trend_gate
-        _htf_block, _htf_size_mult, _htf_note = await evaluate_combined_htf_trend_gate(symbol, signal.signal)
-        self.last_evaluation["htf_gate_evaluated"] = True
-        self.last_evaluation["htf_size_multiplier"] = _htf_size_mult
-        if _htf_block:
-            logger.info(f"[{symbol}] {_htf_block}")
-            self._record_eval(symbol, signal.signal, signal.confidence, _htf_block)
+        if os.getenv("COMBINED_HTF_TREND_GATE", "true").strip().lower() not in ("0", "false", "no", "off"):
+            from backend.services.trading_loop import evaluate_combined_htf_trend_gate
+            _htf_block, _htf_size_mult, _htf_note = await evaluate_combined_htf_trend_gate(symbol, signal.signal)
             self.last_evaluation["htf_gate_evaluated"] = True
-            return None
-        if _htf_size_mult < 1.0:
-            logger.info(f"[{symbol}] HTF trend gate: {_htf_note}")
-        setattr(signal, "htf_size_multiplier", float(_htf_size_mult))
+            self.last_evaluation["htf_size_multiplier"] = _htf_size_mult
+            if _htf_block:
+                logger.info(f"[{symbol}] {_htf_block}")
+                self._record_eval(symbol, signal.signal, signal.confidence, _htf_block)
+                self.last_evaluation["htf_gate_evaluated"] = True
+                return None
+            if _htf_size_mult < 1.0:
+                logger.info(f"[{symbol}] HTF trend gate: {_htf_note}")
+            setattr(signal, "htf_size_multiplier", float(_htf_size_mult))
 
         # 4. Multi-model Pre-Execution Gating (Kronos Sidecar + Heuristic Timing Guard)
         if self.enable_kronos:

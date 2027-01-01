@@ -336,6 +336,7 @@ def test_parse_close_position_financials_and_sync_net_pnl():
 
 @pytest.mark.asyncio
 async def test_macro_event_skips_mock_stale_future_and_counter_h1(monkeypatch):
+    monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "true")
     import time as _time
 
     monkeypatch.setenv("CTRADER_SYMBOL_BLOCKLIST", "none")

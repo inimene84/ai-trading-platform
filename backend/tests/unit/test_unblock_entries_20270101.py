@@ -130,7 +130,8 @@ def _make_engine():
     return eng
 
 
-def test_htf_gate_runs_before_jesse_ml_kelly():
+def test_htf_gate_runs_before_jesse_ml_kelly(monkeypatch):
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "true")
     eng = _make_engine()
     fake_sig = SimpleNamespace(signal="BUY", confidence=0.85, reason="test", metadata={})
     fake_regime = SimpleNamespace(
@@ -158,7 +159,8 @@ def test_htf_gate_runs_before_jesse_ml_kelly():
     assert jesse_mock.call_count == 0
 
 
-def test_stale_jesse_ml_falls_back_to_strategy_confidence_while_fresh_kelly_zero_skips():
+def test_stale_jesse_ml_falls_back_to_strategy_confidence_while_fresh_kelly_zero_skips(monkeypatch):
+    monkeypatch.setenv("COMBINED_HTF_TREND_GATE", "true")
     fake_sig = SimpleNamespace(signal="BUY", confidence=0.80, reason="test", metadata={}, entry_price=50990.0, stop_loss=49500.0, take_profit=54500.0, strategy="test")
     fake_regime = SimpleNamespace(
         regime="TRENDING",

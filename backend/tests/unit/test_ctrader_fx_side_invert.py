@@ -363,7 +363,8 @@ async def test_venue_closed_skip_does_not_invert_candidate():
 
 
 @pytest.mark.asyncio
-async def test_scan_news_inverts_falling_tape_to_buy():
+async def test_scan_news_inverts_falling_tape_to_buy(monkeypatch):
+    monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "true")
     engine = SignalCandidateEngine()
     engine.candidates.clear()
     falling = [

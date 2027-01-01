@@ -77,6 +77,7 @@ async def test_scan_markets_skips_symbols_without_enough_bars():
 
 @pytest.mark.asyncio
 async def test_macro_sell_candidate_has_stop_above_entry(monkeypatch):
+    monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "true")
     """A short with its stop below entry never caps the loss."""
     monkeypatch.setenv("CTRADER_INVERT_SIDE", "false")
     # Volatility must clear the broker minimum stop (10 pips) after the
