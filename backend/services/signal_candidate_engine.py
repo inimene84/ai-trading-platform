@@ -1768,6 +1768,24 @@ class SignalCandidateEngine:
             )
         except Exception as _sst_err:
             logger.debug(f"[{symbol}] shadow_strategy_trades persist skipped: {_sst_err}")
+        try:
+            # SHADOW_LIMIT_PULLBACK (phase a, shadow only): log a pending limit order
+            # for shadow-recorded Donchian/Slingshot signals. Never affects trading.
+            from backend.services.shadow_limit_pullback import schedule_record as _slp_record
+            _slp_record(
+                symbol=symbol,
+                strategy=strat,
+                direction=direction,
+                signal_price=raw_signal.get("entry_price"),
+                stop_loss=raw_signal.get("stop_loss"),
+                take_profit=raw_signal.get("take_profit"),
+                broker=broker,
+                signal_time=datetime.fromtimestamp(int(now_ts), tz=timezone.utc),
+                bar_ts=raw_signal.get("h1_bar_ts") or raw_signal.get("bar_ts"),
+                approval="shadow_candidate",
+            )
+        except Exception as _slp_err:
+            logger.debug(f"[{symbol}] shadow limit pullback skipped: {_slp_err}")
         canon_sym = self._ctrader_instrument_key(symbol)
         key = (canon_sym, strat.upper(), direction)
         cache = getattr(self, "_shadow_logged_until", None)
@@ -2484,6 +2502,24 @@ class SignalCandidateEngine:
                             continue
 
                         self.candidates[candidate["id"]] = candidate
+                        try:
+                            # SHADOW_LIMIT_PULLBACK (phase a, shadow only): approved live
+                            # candidate -> pending shadow limit order. Never affects trading.
+                            from backend.services.shadow_limit_pullback import schedule_record as _slp_record
+                            _slp_record(
+                                symbol=sym,
+                                strategy=str(raw_signal.get("strategy") or ""),
+                                direction=str(raw_signal.get("direction") or ""),
+                                signal_price=raw_signal.get("entry_price"),
+                                stop_loss=raw_signal.get("stop_loss"),
+                                take_profit=raw_signal.get("take_profit"),
+                                broker=broker,
+                                signal_time=datetime.fromtimestamp(int(now_ts), tz=timezone.utc),
+                                bar_ts=raw_signal.get("h1_bar_ts") or raw_signal.get("bar_ts"),
+                                approval="candidate_queued",
+                            )
+                        except Exception as _slp_err:
+                            logger.debug(f"[{sym}] shadow limit pullback skipped: {_slp_err}")
                         if raw_signal.get("strategy") == "DONCHIAN_H1_BREAKOUT":
                             self._mark_donchian_h1_fired(sym, raw_signal.get("h1_bar_ts"))
                         candidates_generated.append(candidate)
