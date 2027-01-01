@@ -369,6 +369,15 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("ℹ TSMOM_LS_VOL disabled (TSMOM_LS_ENABLED=false)")
 
+    # Shadow-only limit-pullback entry logger (phase a). Idle unless
+    # SHADOW_LIMIT_PULLBACK_ENABLED=true. Never places orders.
+    try:
+        from backend.services.shadow_limit_pullback import run_loop as run_shadow_limit_pullback_loop
+        task = asyncio.create_task(run_supervised_task("Shadow Limit Pullback", run_shadow_limit_pullback_loop))
+        background_tasks.append(task)
+    except Exception as _slp_err:
+        logger.warning(f"Shadow Limit Pullback failed to schedule: {_slp_err}")
+
     # Claude timing strategy (Revelio contest) - SHADOW ONLY, never places orders.
     if os.getenv("CLAUDE_TIMING_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
         try:

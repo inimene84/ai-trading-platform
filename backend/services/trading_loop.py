@@ -2197,6 +2197,28 @@ class TradingLoopService:
                         db.add(trade)
                         db.commit()
                         open_slot_committed = True
+                        try:
+                            # SHADOW_LIMIT_PULLBACK (phase a, shadow only): executed
+                            # Binance "combined" entry -> pending shadow limit order.
+                            if (
+                                not decision.is_pyramid
+                                and decision.action in ("BUY", "SELL")
+                                and (getattr(self, "_strategy_name", "") or "combined") == "combined"
+                            ):
+                                from backend.services.shadow_limit_pullback import schedule_record as _slp_record
+                                _slp_record(
+                                    symbol=symbol,
+                                    strategy="combined",
+                                    direction=decision.action,
+                                    signal_price=float(decision.entry_price or filled_px),
+                                    stop_loss=decision.stop_loss,
+                                    take_profit=decision.take_profit,
+                                    broker="binance_futures",
+                                    trade_id=getattr(trade, "id", None),
+                                    approval="combined_entry_executed",
+                                )
+                        except Exception as _slp_err:
+                            logger.debug(f"  [ {symbol} ] shadow limit pullback skipped: {_slp_err}")
 
                         # Write to InfluxDB for Grafana dashboards
                         try:

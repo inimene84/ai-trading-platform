@@ -54,3 +54,13 @@ async def shadow_resolve_now(limit: int = Query(1000, ge=1, le=5000)):
     """Trigger an immediate resolution pass for open shadow trades using live bars."""
     stats = await resolve_open_shadow_trades(limit=limit)
     return {"status": "ok", "stats": stats}
+
+
+@router.get("/limit-pullback/summary")
+async def shadow_limit_pullback_summary(
+    days: float = Query(7.0, ge=0.1, le=90.0, description="Lookback window in days"),
+):
+    """Shadow-only limit-pullback entry results vs market entry and always-short."""
+    from backend.services.shadow_limit_pullback import summarize
+
+    return summarize(days=days)
