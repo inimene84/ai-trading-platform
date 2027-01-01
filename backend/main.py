@@ -357,9 +357,29 @@ async def lifespan(app: FastAPI):
         from backend.services.tsmom_ls_service import tsmom_ls_service
         task = asyncio.create_task(run_supervised_task("TSMOM_LS_VOL cTrader Demo", tsmom_ls_service.run_loop))
         background_tasks.append(task)
+
+    # Shadow strategy outcome resolver (uses live cTrader connection + Binance klines)
+    try:
+        from backend.services.shadow_strategy_tracker import run_shadow_strategy_loop
+        task = asyncio.create_task(run_supervised_task("Shadow Strategy Tracker", run_shadow_strategy_loop))
+        background_tasks.append(task)
+    except Exception as _sst_err:
+        logger.warning(f"Shadow Strategy Tracker failed to schedule: {_sst_err}")
         logger.info("✓ TSMOM_LS_VOL cTrader demo strategy scheduled under supervisor")
     else:
         logger.info("ℹ TSMOM_LS_VOL disabled (TSMOM_LS_ENABLED=false)")
+
+    # Claude timing strategy (Revelio contest) - SHADOW ONLY, never places orders.
+    if os.getenv("CLAUDE_TIMING_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from backend.services.claude_timing_service import claude_timing_service
+            task = asyncio.create_task(run_supervised_task("CLAUDE_TIMING shadow", claude_timing_service.run_loop))
+            background_tasks.append(task)
+            logger.info("✓ CLAUDE_TIMING shadow-only strategy scheduled under supervisor")
+        except Exception as _ct_err:
+            logger.warning(f"CLAUDE_TIMING shadow failed to schedule: {_ct_err}")
+    else:
+        logger.info("ℹ CLAUDE_TIMING disabled (CLAUDE_TIMING_ENABLED=false)")
 
     yield
 

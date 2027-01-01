@@ -828,10 +828,7 @@ class TradingLoopService:
         doesn't immediately re-enter a symbol that just stopped out."""
         db = SessionLocal()
         try:
-            window_min = max(
-                getattr(self.risk_config, "sl_cooldown_minutes", 30),
-                getattr(self.risk_config, "opinion_close_cooldown_min", 30),
-            )
+            window_min = getattr(self.risk_config, "sl_cooldown_minutes", 30)
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=window_min)
             recent = db.query(Trade).filter(
                 Trade.status == "closed", Trade.closed_at.isnot(None)
@@ -841,6 +838,10 @@ class TradingLoopService:
                 closed = t.closed_at
                 if closed and closed.tzinfo is None:
                     closed = closed.replace(tzinfo=timezone.utc)
+                pnl = getattr(t, "pnl", None)
+                # Only losing closes start an SL cooldown; winners/unknown PnL do not.
+                if pnl is None or float(pnl) >= 0:
+                    continue
                 if closed and closed >= cutoff and t.symbol not in self._sl_cooldown:
                     self._sl_cooldown[t.symbol] = closed
                     restored += 1
@@ -1633,7 +1634,7 @@ class TradingLoopService:
             cooldown_active = False
             if symbol in self._sl_cooldown:
                 elapsed = (datetime.now(timezone.utc) - self._sl_cooldown[symbol]).total_seconds() / 60
-                if elapsed < getattr(self.risk_config, "opinion_close_cooldown_min", 30):
+                if elapsed < getattr(self.risk_config, "sl_cooldown_minutes", 30):
                     cooldown_active = True
                 else:
                     del self._sl_cooldown[symbol]
@@ -1915,6 +1916,37 @@ class TradingLoopService:
                                 symbol,
                                 prm_reason,
                             )
+                            try:
+                                _strat = getattr(self, "_strategy_name", "") or "combined"
+                                _act = getattr(decision, "action", "")
+                                from backend.services.portfolio_risk_manager import is_shadow_strategy as _is_sh
+                                if "SHADOW_ONLY" in (prm_reason or "") or _is_sh(_strat, direction=_act, symbol=symbol):
+                                    from backend.services.shadow_strategy_tracker import record_shadow_strategy_candidate
+                                    _ep = float(getattr(decision, "entry_price", 0.0) or 0.0)
+                                    _sl = getattr(decision, "stop_loss", None)
+                                    _tp = getattr(decision, "take_profit", None)
+                                    _qty = getattr(decision, "quantity", None)
+                                    _risk_usd = (
+                                        abs(_ep - float(_sl)) * float(_qty)
+                                        if _ep > 0 and _sl and _qty
+                                        else None
+                                    )
+                                    record_shadow_strategy_candidate(
+                                        symbol=symbol,
+                                        strategy=_strat,
+                                        direction=_act,
+                                        entry_price=_ep,
+                                        stop_loss=float(_sl) if _sl else None,
+                                        take_profit=float(_tp) if _tp else None,
+                                        broker="binance_futures",
+                                        size=float(_qty) if _qty is not None else None,
+                                        risk_usd=round(_risk_usd, 4) if _risk_usd else None,
+                                        confidence=float(getattr(decision, "confidence", 0.0) or 0.0),
+                                        reason=f"PRM {prm_reason}",
+                                        source="binance_loop",
+                                    )
+                            except Exception as _sst_err:
+                                logger.debug(f"shadow_strategy_trades binance record skipped: {_sst_err}")
                             signal_status = "rejected"
                             signal_reason = f"{signal_reason} | PRM {prm_reason}"
                             decision = None

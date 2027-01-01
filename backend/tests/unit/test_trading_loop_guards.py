@@ -445,6 +445,7 @@ def test_reconstruct_cooldowns_restores_from_recent_closes():
         symbol="BTCUSDT",
         status="closed",
         closed_at=recent_close.replace(tzinfo=None),  # tz-naive (DB default)
+        pnl=-5.0,  # losing close: only losses start an SL cooldown
     )
 
     db = MagicMock()

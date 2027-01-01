@@ -33,6 +33,7 @@ from backend.routes.control_plane import router as control_plane_router
 from backend.routes.ingestion import router as ingestion_router
 from backend.routes.desk import router as desk_router
 from backend.routes.trend_d1 import router as trend_d1_router
+from backend.routes.shadow import router as shadow_router
 
 # Main API router
 api_router = APIRouter()
@@ -95,3 +96,5 @@ api_router.include_router(devils_advocate_router, tags=["devils-advocate"])
 api_router.include_router(devils_advocate_router, prefix="/api", tags=["devils-advocate-api"])
 api_router.include_router(trend_d1_router, tags=["trend-d1"])
 api_router.include_router(trend_d1_router, prefix="/api", tags=["trend-d1-api"])
+api_router.include_router(shadow_router, tags=["shadow"])
+api_router.include_router(shadow_router, prefix="/api", tags=["shadow-api"])

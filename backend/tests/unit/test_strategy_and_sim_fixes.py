@@ -158,6 +158,7 @@ def test_fade_and_slingshot_demoted_to_shadow_and_classified():
 @pytest.mark.asyncio
 async def test_shadow_fade_does_not_block_live_strategy_or_execute_when_forced(monkeypatch):
     monkeypatch.setenv("CTRADER_INVERT_SIDE", "false")
+    monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "true")
     engine = SignalCandidateEngine()
     bars = [{"close": 1.10 + i * 0.0002, "high": 1.102, "low": 1.098, "volume": 100} for i in range(25)]
     fade_sig = {
