@@ -99,6 +99,17 @@ def is_ctrader_trade(trade) -> bool:
         return True
     symbol = getattr(trade, "symbol", "")
     return is_ctrader_symbol(symbol if isinstance(symbol, str) else "")
+def is_tsmom_v2_trade(trade) -> bool:
+    """True for TSMOM_V2_V16 / TSMOM_V2_V17 portfolio-rebalance paper rows.
+
+    These sleeves are managed exclusively by TSMOMV2Service (daily UTC close
+    rebalance + per-position -8% emergency stop) and must never be modified by
+    the 15m combined exit manager, partial TP, trailing stop, or duplicate guard.
+    """
+    strat = str(getattr(trade, "strategy", "") or "").strip().upper()
+    return strat.startswith("TSMOM_V2_")
+
+
 def trades_for_direction_cap(all_open: list, broker_name: str) -> list:
     """Scope same-direction / exposure caps to one broker.
 
@@ -109,7 +120,7 @@ def trades_for_direction_cap(all_open: list, broker_name: str) -> list:
     if name == "binance_futures":
         return [
             t for t in all_open
-            if not is_ctrader_trade(t)
+            if not is_ctrader_trade(t) and not is_tsmom_v2_trade(t)
         ]
     if name == "ctrader":
         return [t for t in all_open if is_ctrader_trade(t)]
@@ -665,7 +676,7 @@ class TrailingStopManager:
 
             trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"])).all()
             for trade in trades:
-                if is_ctrader_trade(trade):
+                if is_ctrader_trade(trade) or is_tsmom_v2_trade(trade):
                     continue
                 if not trade.entry_price:
                     continue
@@ -856,7 +867,7 @@ class PartialTPManager:
 
             trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"])).all()
             for trade in trades:
-                if is_ctrader_trade(trade):
+                if is_ctrader_trade(trade) or is_tsmom_v2_trade(trade):
                     continue
                 if not trade.entry_price or not trade.quantity:
                     continue
@@ -949,7 +960,7 @@ class PartialTPManager:
                 t for t in db.query(Trade)
                 .filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"]))
                 .all()
-                if not is_ctrader_trade(t)
+                if not is_ctrader_trade(t) and not is_tsmom_v2_trade(t)
             ]
             if not trades:
                 return
@@ -1089,7 +1100,7 @@ class ExchangeProtectionManager:
             trades = db.query(Trade).filter(Trade.status.in_(["open", "filled"])).all()
             by_symbol: dict[str, Trade] = {}
             for trade in trades:
-                if is_ctrader_trade(trade):
+                if is_ctrader_trade(trade) or is_tsmom_v2_trade(trade):
                     continue
                 if not trade.stop_loss and not trade.take_profit:
                     continue
@@ -1137,7 +1148,7 @@ class ExchangeProtectionManager:
 
             trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status.in_(["open", "filled"])).all()
             for trade in trades:
-                if is_ctrader_trade(trade):
+                if is_ctrader_trade(trade) or is_tsmom_v2_trade(trade):
                     continue
                 if not trade.stop_loss and not trade.take_profit:
                     continue

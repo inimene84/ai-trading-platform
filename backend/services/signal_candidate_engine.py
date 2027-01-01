@@ -2321,6 +2321,23 @@ class SignalCandidateEngine:
                             )
                             if htf_veto:
                                 continue
+                        # JM_3STATE regime filter (SHADOW / LOG ONLY): log what Bear/Neutral
+                        # would have done to SLINGSHOT_PULLBACK_REENTRY BUY. Never blocks.
+                        if (
+                            str(raw_signal.get("strategy") or "") == "SLINGSHOT_PULLBACK_REENTRY"
+                            and str(raw_signal.get("direction") or "").upper() == "BUY"
+                        ):
+                            try:
+                                from backend.services.jm_regime_service import jm_regime_service
+
+                                jm_regime_service.log_slingshot_shadow_decision(
+                                    symbol=sym,
+                                    direction="BUY",
+                                    broker=broker,
+                                    entry_price=raw_signal.get("entry_price"),
+                                )
+                            except Exception as _jm_err:
+                                logger.debug("JM_REGIME_SHADOW log skipped: %s", _jm_err)
                         if broker == "ctrader":
                             sl, tp = CTraderService.clamp_protective_prices(
                                 sym,
