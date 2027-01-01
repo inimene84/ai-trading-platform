@@ -91,6 +91,22 @@ async def main() -> int:
                 f"{r['strategy']:<32} {r['direction']:<5} {r['n']:>5} "
                 f"{r['win_rate'] * 100:>6.1f}% {r['avg_shadow_r']:>+8.3f} {r['avg_mfe_r']:>+7.2f}"
             )
+    try:
+        from backend.services.shadow_strategy_tracker import get_shadow_summary
+        s = get_shadow_summary(windows=(args.days,))
+        w = s.get("windows", {}).get(f"{args.days}d", {})
+        rows = w.get("by_strategy_symbol", [])
+        if rows:
+            print(f"\n=== SHADOW STRATEGY OUTCOMES (last {args.days}d) ===")
+            print(f"{'strategy':<30} {'symbol':<10} {'n':>4} {'closed':>6} {'win%':>7} {'totR':>8} {'PF':>6}")
+            for r in rows:
+                pf_s = f"{r['profit_factor']:.2f}" if r.get("profit_factor") is not None else "n/a"
+                print(
+                    f"{r['strategy']:<30} {r['symbol']:<10} {r['n']:>4} {r['closed_n']:>6} "
+                    f"{r['win_rate']*100:>6.1f}% {r['total_r']:>+8.2f} {pf_s:>6}"
+                )
+    except Exception as _err:
+        logger.debug(f"shadow strategy summary skipped: {_err}")
     return 0
 
 

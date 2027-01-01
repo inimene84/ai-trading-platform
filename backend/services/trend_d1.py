@@ -734,11 +734,24 @@ def portfolio_series(session: Any, variant: str = "A") -> Optional[pd.DataFrame]
         return None
     states = session.query(TrendD1State).filter(TrendD1State.variant == variant).all()
     eq = d.pivot(index="date", columns="symbol", values="equity").sort_index().ffill()
-    start_total = sum(float(st.start_equity or 0.0) for st in states) or float(eq.iloc[0].sum())
+    # Flow-neutral sleeve return. Symbols can join the sleeve later (6 symbols
+    # were added on 2026-12-28), and their starting capital is an inflow, not a
+    # gain. Each symbol base is its previous marked equity, or its own
+    # start_equity on its first marked day. The old code divided the first day
+    # by the CURRENT sum of all start equities (17,500 vs 10,000 then), which
+    # produced a fake ~42.9% drawdown.
+    starts = {st.symbol: float(st.start_equity or 0.0) for st in states}
+    base = eq.shift(1)
+    for col in eq.columns:
+        first = eq[col].first_valid_index()
+        if first is None:
+            continue
+        start_eq = starts.get(col) or 0.0
+        base.loc[first, col] = start_eq if start_eq > 0 else float(eq.loc[first, col])
+    base = base.where(eq.notna())
     total = eq.sum(axis=1)
-    prev = total.shift(1)
-    prev.iloc[0] = start_total
-    paper = total / prev - 1.0
+    base_total = base.sum(axis=1)
+    paper = (total / base_total.where(base_total > 0) - 1.0).fillna(0.0)
     replay_ret = d.pivot(index="date", columns="symbol", values="replay_ret").sort_index().mean(axis=1, skipna=True)
     out = pd.DataFrame({"equity": total, "paper_ret": paper, "replay_ret": replay_ret})
     out["delta_bp"] = (out["paper_ret"] - out["replay_ret"]) * 1e4

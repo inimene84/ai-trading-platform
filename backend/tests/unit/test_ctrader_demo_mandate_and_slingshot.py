@@ -233,3 +233,23 @@ def test_max_protective_distance_allows_crypto_and_metal_targets_while_keeping_f
         assert validated == (sl_c, tp_c)
 
 
+def test_fade_and_macro_live_overrides_respect_whitelist_and_defaults(monkeypatch):
+    from backend.services.portfolio_risk_manager import is_shadow_strategy
+
+    # Default off -> shadowed
+    assert is_shadow_strategy("FADE_OVEREXTENSION", direction="BUY", symbol="BTCUSD") is True
+    assert is_shadow_strategy("MACRO_EVENT_POST_REACTION", direction="BUY", symbol="EURUSD") is True
+
+    # Enable FADE live on whitelist only
+    monkeypatch.setenv("FADE_LIVE_ENABLED", "true")
+    monkeypatch.setenv("FADE_LIVE_SYMBOLS", "BTCUSD,ETHUSD,EURUSD,XAUUSD")
+    assert is_shadow_strategy("FADE_OVEREXTENSION", direction="SELL", symbol="BTCUSDT") is False
+    assert is_shadow_strategy("FADE_OVEREXTENSION", direction="BUY", symbol="XAUUSD") is False
+    assert is_shadow_strategy("FADE_OVEREXTENSION", direction="BUY", symbol="GBPUSD") is True
+
+    # Enable MACRO_EVENT live
+    monkeypatch.setenv("MACRO_EVENT_LIVE_ENABLED", "true")
+    assert is_shadow_strategy("MACRO_EVENT_POST_REACTION", direction="BUY", symbol="EURUSD") is False
+
+
+
