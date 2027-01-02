@@ -106,6 +106,9 @@ def parse_close_position_financials(deal: Any, close_detail: Any) -> Dict[str, O
     return out
 
 
+_auth_state_lock = threading.RLock()
+
+
 class CTraderProtocol:
     """cTrader TCP Protobuf framing protocol handler."""
 
@@ -324,10 +327,31 @@ class CTraderProtocol:
 
             elif ptype == 2103:  # ProtoOAAccountAuthRes
                 logger.info(f"cTrader Account {self._creds.get('account_id')} authenticated! Ready to trade.")
-                self._service._authenticated = True
-                self._service._protocol = self
-                self._service._auth_event.set()
+                svc = self._service
+                # Authentication can finish after the 15s wait in _connect_unlocked
+                # timed out and switched the service to paper/dry-run. Restore the
+                # session here so a late success actually talks to the broker.
+                # Order placement is still guarded separately by _orders_live_blocked.
+                late = False
+                with _auth_state_lock:
+                    svc._authenticated = True
+                    svc._protocol = self
+                    intentional = getattr(svc, "_intentional_disconnect", False)
+                    if not intentional:
+                        late = bool(svc._dry_run)
+                        svc._dry_run = False
+                        svc._next_connect_ok_at = 0.0
+                        svc._reconnect_delay = 5.0
+                        svc._last_protocol_error = None
+                if late:
+                    logger.warning("cTrader authentication completed after connect timeout — paper/dry-run disabled.")
                 self._start_heartbeat()
+                if not getattr(svc, "_intentional_disconnect", False):
+                    try:
+                        svc.start_equity_refresh_timer()
+                    except Exception as e:
+                        logger.warning(f"cTrader equity timer could not start: {e}")
+                svc._auth_event.set()
 
                 # 1. Fetch balance & account specs
                 req_trader = msgs.ProtoOATraderReq()
@@ -1935,7 +1959,21 @@ class CTraderService(BrokerService):
             return False
 
     def _mark_connect_failure(self, reason: str) -> None:
-        self._dry_run = True
+        with _auth_state_lock:
+            if (
+                getattr(self, "_authenticated", False)
+                and getattr(self, "_connected", False)
+                and not getattr(self, "_intentional_disconnect", False)
+            ):
+                logger.info(
+                    "cTrader connect reported '%s', but the account is authenticated — keeping broker session.",
+                    reason,
+                )
+                return
+            self._dry_run = True
+            self._record_connect_failure(reason)
+
+    def _record_connect_failure(self, reason: str) -> None:
         delay = 60.0 if "CANT_ROUTE" in str(self._last_protocol_error or reason) else self._reconnect_delay
         self._next_connect_ok_at = time.time() + delay
         self._reconnect_delay = min(max(delay, self._reconnect_delay) * 2.0, 180.0)
